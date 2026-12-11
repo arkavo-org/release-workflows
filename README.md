@@ -1,6 +1,11 @@
 # arkavo-org/release-workflows
 
-Hardened, SHA-pinned **SLSA Build L3** reusable release workflows for the Arkavo Post-Quantum Merkle Tree Certificate (MTC) PKI stack (`certificate-authority`, `registration-authority`, `activity`).
+Hardened, SHA-pinned **SLSA Build L3** reusable release workflows for the Arkavo Post-Quantum Merkle Tree Certificate (MTC) PKI stack (`certificate-authority`, `registration-authority`, `activity`, and `unbound-build`).
+
+## Workflows
+
+- **`.github/workflows/rust-release.yml`** — Deterministic dual-arch Rust (`1.100.1-bookworm`, `cargo-auditable`, `glibc <= 2.36`) release pipeline for `certificate-authority`, `registration-authority`, and `activity`.
+- **`.github/workflows/unbound-release.yml`** — Deterministic dual-arch C/autotools release pipeline for `unbound-build` (`arkavo-unbound`), verifying upstream NLnet Labs Unbound tarballs via SHA-256 + pinned OpenPGP G2 release key (`231018690C4D903EF419146AA144323DEAACDF45`), building inside the same digest-pinned Bookworm toolchain container with zero `apt-get` calls, PIE + Full RELRO + `BIND_NOW`, minimal dynamic libs (`libc.so.6`, `libssl.so.3`, `libcrypto.so.3` with `GLIBC <= 2.36` and `OPENSSL <= 3.0`), independent bit-for-bit `rebuild-verify`, CycloneDX + SPDX SBOMs, Cosign v3.1.6 Sigstore Bundle v0.3, and SLSA Build L3 provenance.
 
 ## Why a Separate Public Repository?
 
