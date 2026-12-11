@@ -1,0 +1,3 @@
+# Authorized SSH release tag signers for Arkavo MTC repositories.
+# Format: <principal> <key-type> <public-key>
+paul@arkavo.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDzrVLVrRNJO6bEJ1LxnQ/UDZ/R3dml8u+9tuFtJ8Xw1
