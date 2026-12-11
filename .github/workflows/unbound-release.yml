@@ -1,27 +1,26 @@
 # Hardened SLSA Build L3 reusable C/autotools release workflow for Arkavo Unbound.
 #
-# Callers MUST pin this workflow by full 40-character commit SHA:
+# Callers MUST pin this workflow by full 40-character commit SHA on main:
 #   uses: arkavo-org/release-workflows/.github/workflows/unbound-release.yml@<40-char-sha>
 #
 # Security guarantees:
-# - Strict least-privilege job isolation (no checkout or untrusted code in signing job).
+# - Strict least-privilege job isolation (no actions/checkout in sbom or sign-and-publish).
 # - Gate verifies bare-semver tag, push-only trigger, commit ancestry on origin/main,
-#   SSH tag signature against pinned ALLOWED_TAG_SIGNERS, release non-existence, strict
-#   source.toml manifest schema, official nlnetlabs.nl HTTPS URL, tarball SHA-256, and
-#   detached OpenPGP (.asc) signature against the pinned NLnet Labs G2 release key.
-# - Native amd64/arm64 builds compile from the verified tarball inside digest-pinned
-#   public.ecr.aws/docker/library/rust:1.100.1-bookworm (glibc 2.36, OpenSSL 3.0) with
-#   ZERO apt-get calls, full PIE + RELRO + BIND_NOW hardening, minimal NEEDED libs
-#   (libc + libssl.so.3 + libcrypto.so.3 only), -ffile-prefix-map, ZERO_AR_DATE=1,
-#   and SOURCE_DATE_EPOCH.
-# - Independent rebuild-verify job rebuilds BOTH arches from a distinct directory depth
-#   and fails closed if a single byte differs.
-# - Isolated sbom job emits deterministic CycloneDX 1.5 + SPDX 2.3 JSON SBOMs recording
-#   the exact compiled binary digests, NLnet Labs Unbound CPE/PURL, tarball SHA-256,
-#   OpenPGP fingerprint, and build container digest.
-# - Sigstore Bundle v0.3 (cosign v3.1.6 with Rekor inclusion proof + RFC 3161 TSA) on
-#   EVERY shipped file, plus GitHub SLSA Build Provenance + CycloneDX SBOM attestations.
-# - Atomic draft -> upload -> publish (never --clobber) compatible with GitHub Immutable Releases.
+#   annotated SSH tag object binding (tag header == ref, dereferenced commit == GITHUB_SHA,
+#   SSH armor, pinned ALLOWED_TAG_SIGNERS), strict source.toml parsed via isolated
+#   `python3 -I` + bash re-validation against MIN_UPSTREAM_VERSION, official nlnetlabs.nl
+#   URL, tarball SHA-256, and strict single-signature gpgv VALIDSIG (SHA-256/SHA-512 only,
+#   rejecting expired/revoked/multiple signatures) against pinned NLnet Labs G2 fingerprint.
+# - Sealed dual-arch Bookworm builds (zero apt-get calls) with PIE (DF_1_PIE), Full RELRO +
+#   BIND_NOW, stack-clash-protection, CET/BTI+PAC, minimal NEEDED libs (libc + libssl.so.3 +
+#   libcrypto.so.3), GLIBC <= 2.36, OPENSSL <= 3.0, workspace-path leak check, and unbound -V.
+# - Per-arch rebuild-verify jobs independently rebuild from a deeper path, verify bit-for-bit
+#   parity, and export per-file SHA-256 digests as trusted job outputs.
+# - Isolated sbom & sign-and-publish jobs download ONLY exact named artifacts (never wildcard
+#   merge-multiple), assert exact file sets, re-verify every SHA-256 against trusted job outputs,
+#   emit CycloneDX 1.5 + SPDX 2.3 JSON SBOMs, sign every shipped file + SHA256SUMS with Cosign
+#   v3.1.6 (Sigstore Bundle v0.3), attest SLSA Build Provenance + CycloneDX SBOM, and publish
+#   atomically with `--verify-tag` for GitHub Immutable Releases.
 
 name: Hardened Unbound Release (SLSA L3)
 
@@ -56,9 +55,10 @@ defaults:
 
 env:
   COSIGN_VERSION: "v3.1.6"
-  # Digest-pinned Debian Bookworm toolchain image (glibc 2.36, OpenSSL 3.0, gcc, make, libssl-dev).
-  # Shared with rust-release.yml so zero apt-get calls occur inside build or rebuild-verify.
+  # Single source of truth for the digest-pinned Bookworm toolchain container (emitted as gate output for container.image & SBOM).
   BUILD_CONTAINER_IMAGE: "public.ecr.aws/docker/library/rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85"
+  # Minimum accepted NLnet Labs Unbound version (prevents rollback to older signed tarballs with CVEs).
+  MIN_UPSTREAM_VERSION: "1.26.3"
   # Pinned Arkavo maintainer SSH tag signers.
   ALLOWED_TAG_SIGNERS: |
     paul@arkavo.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDzrVLVrRNJO6bEJ1LxnQ/UDZ/R3dml8u+9tuFtJ8Xw1
@@ -76,6 +76,8 @@ jobs:
       version: ${{ steps.validate.outputs.version }}
       source_date_epoch: ${{ steps.validate.outputs.source_date_epoch }}
       is_tag_release: ${{ steps.validate.outputs.is_tag_release }}
+      is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
+      build_image: ${{ steps.validate.outputs.build_image }}
       upstream_version: ${{ steps.verify_source.outputs.upstream_version }}
       tarball_url: ${{ steps.verify_source.outputs.tarball_url }}
       tarball_sha256: ${{ steps.verify_source.outputs.tarball_sha256 }}
@@ -116,6 +118,7 @@ jobs:
             exit 1
           fi
 
+          IS_PRERELEASE="false"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             if [[ "${GITHUB_EVENT_NAME}" != "push" ]]; then
               echo "ERROR: tag releases must be triggered by push events (got ${GITHUB_EVENT_NAME})" >&2
@@ -126,23 +129,49 @@ jobs:
               echo "ERROR: tag '${VERSION}' does not match bare semver MAJOR.MINOR.PATCH[-prerelease] (no 'v' prefix)" >&2
               exit 1
             fi
+            if [[ "${VERSION}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
 
-            # Verify tagged commit is an ancestor of origin/main.
+            # Verify tagged commit is an ancestor of origin/main and matches GITHUB_SHA.
             git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1 \
               || { echo "ERROR: refs/remotes/origin/main not available for ancestry check" >&2; exit 1; }
-            git merge-base --is-ancestor HEAD refs/remotes/origin/main \
+            [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]] \
+              || { echo "ERROR: HEAD does not match GITHUB_SHA (${GITHUB_SHA})" >&2; exit 1; }
+            git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main \
               || { echo "ERROR: tagged commit ${GITHUB_SHA} is not an ancestor of origin/main" >&2; exit 1; }
             echo "OK: ${GITHUB_SHA} is an ancestor of origin/main"
 
-            # Verify annotated SSH tag signature against pinned allowed_signers.
-            printf '%s\n' "${ALLOWED_TAG_SIGNERS}" > /tmp/allowed_signers
-            git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=/tmp/allowed_signers verify-tag "${VERSION}"
-            rm -f /tmp/allowed_signers
-            echo "OK: SSH tag signature verified for ${VERSION}"
+            # Fetch the exact annotated tag object from origin and verify:
+            # 1) it is an annotated tag object (not lightweight),
+            # 2) its signed `tag <name>` header matches ${VERSION} (blocks cross-version tag replay),
+            # 3) its dereferenced commit equals ${GITHUB_SHA},
+            # 4) its signature uses SSH armor and verifies against pinned ALLOWED_TAG_SIGNERS.
+            TAG_REF="refs/tags/${VERSION}"
+            git fetch --force --no-tags origin "+${TAG_REF}:${TAG_REF}"
+            [[ "$(git cat-file -t "${TAG_REF}")" == "tag" ]] \
+              || { echo "ERROR: ${TAG_REF} must be an annotated signed tag object" >&2; exit 1; }
+            SIGNED_TAG_NAME="$(git cat-file tag "${TAG_REF}" | sed -n '1,/^$/s/^tag //p')"
+            [[ "${SIGNED_TAG_NAME}" == "${VERSION}" ]] \
+              || { echo "ERROR: signed tag header '${SIGNED_TAG_NAME}' != ref '${VERSION}' (possible tag replay)" >&2; exit 1; }
+            [[ "$(git rev-parse "${TAG_REF}^{commit}")" == "${GITHUB_SHA}" ]] \
+              || { echo "ERROR: ${TAG_REF} does not resolve to GITHUB_SHA (${GITHUB_SHA})" >&2; exit 1; }
+            git cat-file tag "${TAG_REF}" | grep -qx -- '-----BEGIN SSH SIGNATURE-----' \
+              || { echo "ERROR: ${TAG_REF} must carry an SSH signature" >&2; exit 1; }
 
-            # Fail closed before building or signing if a release already exists for this tag.
-            if gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            SIGNERS_FILE="$(mktemp)"
+            printf '%s\n' "${ALLOWED_TAG_SIGNERS}" > "${SIGNERS_FILE}"
+            git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="${SIGNERS_FILE}" verify-tag "${TAG_REF}"
+            rm -f "${SIGNERS_FILE}"
+            echo "OK: annotated SSH tag signature + tag-header binding verified for ${VERSION}"
+
+            # Fail closed if a release already exists, distinguishing 404 from API errors.
+            HTTP_CODE="$( (gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}" -i 2>&1 || true) | awk 'toupper($1) ~ /^HTTP\// { code=$2 } END { print code+0 }' )"
+            if [[ "${HTTP_CODE}" == "200" ]]; then
               echo "ERROR: release ${VERSION} already exists; refusing to re-sign or overwrite" >&2
+              exit 1
+            elif [[ "${HTTP_CODE}" != "404" ]]; then
+              echo "ERROR: unexpected GitHub API HTTP ${HTTP_CODE} checking release ${VERSION}; failing closed" >&2
               exit 1
             fi
 
@@ -153,11 +182,15 @@ jobs:
           fi
 
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "source_date_epoch=${SOURCE_DATE_EPOCH}" >> "${GITHUB_OUTPUT}"
-          echo "OK: validated version=${VERSION} source_date_epoch=${SOURCE_DATE_EPOCH}"
+          {
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "source_date_epoch=${SOURCE_DATE_EPOCH}"
+            echo "build_image=${BUILD_CONTAINER_IMAGE}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "OK: validated version=${VERSION} prerelease=${IS_PRERELEASE} source_date_epoch=${SOURCE_DATE_EPOCH}"
 
-      - name: Validate source manifest, download Unbound tarball, and verify SHA-256 + OpenPGP signature
+      - name: Validate source manifest, download Unbound tarball, and verify SHA-256 + strict OpenPGP signature
         id: verify_source
         env:
           INPUT_MANIFEST_PATH: ${{ inputs.manifest_path }}
@@ -166,15 +199,25 @@ jobs:
           set -euo pipefail
           mkdir -p verified-source
 
-          python3 - <<'PY' > /tmp/parsed_manifest.env
-          import json, os, re, shlex, sys, tomllib
+          ABS_MANIFEST="${GITHUB_WORKSPACE}/${INPUT_MANIFEST_PATH}"
+          ABS_OUT="${GITHUB_WORKSPACE}/verified-source/verified-manifest.json"
+          ISO_DIR="$(mktemp -d)"
+          trap 'rm -rf "${ISO_DIR}" "${GNUPGHOME:-}"' EXIT
 
-          manifest_path = os.environ["INPUT_MANIFEST_PATH"]
+          # Run Python in isolated mode (-I) from an empty temp directory so no file in the
+          # caller checkout can shadow stdlib modules (e.g. tomllib/json/re). Never `source` output.
+          (
+            cd "${ISO_DIR}"
+            python3 -I - "${ABS_MANIFEST}" "${ABS_OUT}" <<'PY'
+          import json, os, re, sys, tomllib
+
+          manifest_path, out_path = sys.argv[1], sys.argv[2]
           allowed_fps = {
               fp.strip().upper()
               for fp in os.environ["ALLOWED_UPSTREAM_GPG_FINGERPRINTS"].split(",")
               if fp.strip()
           }
+          min_ver = tuple(int(x) for x in os.environ["MIN_UPSTREAM_VERSION"].split("."))
 
           with open(manifest_path, "rb") as f:
               data = tomllib.load(f)
@@ -203,6 +246,8 @@ jobs:
           ver = data["upstream_version"]
           if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
               sys.exit(f"ERROR: invalid upstream_version {ver!r}")
+          if tuple(int(x) for x in ver.split(".")) < min_ver:
+              sys.exit(f"ERROR: upstream_version {ver!r} is older than pinned MIN_UPSTREAM_VERSION {os.environ['MIN_UPSTREAM_VERSION']!r}")
 
           expected_tarball_url = f"https://nlnetlabs.nl/downloads/unbound/unbound-{ver}.tar.gz"
           if data["tarball_url"] != expected_tarball_url:
@@ -223,24 +268,27 @@ jobs:
           if data["license"] != "BSD-3-Clause":
               sys.exit(f"ERROR: unexpected upstream license {data['license']!r}")
 
-          with open("verified-source/verified-manifest.json", "w", encoding="utf-8") as out:
+          data["gpg_fingerprint"] = fp
+          with open(out_path, "w", encoding="utf-8") as out:
               json.dump(data, out, indent=2, sort_keys=True)
               out.write("\n")
-
-          for k, env_name in [
-              ("upstream_version", "UPSTREAM_VERSION"),
-              ("tarball_url", "TARBALL_URL"),
-              ("signature_url", "SIGNATURE_URL"),
-              ("tarball_sha256", "TARBALL_SHA256"),
-              ("gpg_fingerprint", "GPG_FINGERPRINT"),
-              ("license", "UPSTREAM_LICENSE"),
-          ]:
-              print(f"{env_name}={shlex.quote(data[k])}")
           PY
+          )
 
-          # shellcheck disable=SC1091
-          source /tmp/parsed_manifest.env
-          rm -f /tmp/parsed_manifest.env
+          # Parse JSON safely via jq (zero shell eval/source) and independently re-check trust anchors in bash.
+          UPSTREAM_VERSION="$(jq -er '.upstream_version' "${ABS_OUT}")"
+          TARBALL_URL="$(jq -er '.tarball_url' "${ABS_OUT}")"
+          SIGNATURE_URL="$(jq -er '.signature_url' "${ABS_OUT}")"
+          TARBALL_SHA256="$(jq -er '.tarball_sha256' "${ABS_OUT}")"
+          GPG_FINGERPRINT="$(jq -er '.gpg_fingerprint' "${ABS_OUT}")"
+          UPSTREAM_LICENSE="$(jq -er '.license' "${ABS_OUT}")"
+
+          [[ "${UPSTREAM_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "${TARBALL_URL}" == "https://nlnetlabs.nl/downloads/unbound/unbound-${UPSTREAM_VERSION}.tar.gz" ]]
+          [[ "${SIGNATURE_URL}" == "${TARBALL_URL}.asc" ]]
+          [[ "${TARBALL_SHA256}" =~ ^[0-9a-f]{64}$ ]]
+          [[ ",${ALLOWED_UPSTREAM_GPG_FINGERPRINTS}," == *",${GPG_FINGERPRINT},"* ]]
+          [[ "${UPSTREAM_LICENSE}" == "BSD-3-Clause" ]]
 
           TARBALL="verified-source/unbound-${UPSTREAM_VERSION}.tar.gz"
           SIGFILE="${TARBALL}.asc"
@@ -248,17 +296,16 @@ jobs:
           curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 "${TARBALL_URL}" -o "${TARBALL}"
           curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 "${SIGNATURE_URL}" -o "${SIGFILE}"
 
-          echo "${TARBALL_SHA256}  ${TARBALL}" | sha256sum -c -
+          printf '%s  %s\n' "${TARBALL_SHA256}" "${TARBALL}" | sha256sum -c -
           echo "OK: tarball SHA-256 verified (${TARBALL_SHA256})"
 
           GNUPGHOME="$(mktemp -d)"
           chmod 0700 "${GNUPGHOME}"
           export GNUPGHOME
-          trap 'rm -rf "${GNUPGHOME}"' EXIT
 
+          # Import keyring, verify it contains ONLY the pinned primary fingerprint, and export
+          # binary keyring for strict gpgv verification.
           gpg --batch --import "${INPUT_KEYRING_PATH}"
-
-          # Fail closed unless the imported keyring contains ONLY the pinned primary key fingerprint.
           PRIMARY_FPS="$(gpg --batch --with-colons --fingerprint | awk -F: '
             $1 == "pub" { want_fpr = 1; next }
             $1 == "fpr" && want_fpr { print toupper($10); want_fpr = 0 }
@@ -267,17 +314,34 @@ jobs:
             echo "ERROR: keyring primary fingerprints '${PRIMARY_FPS}' != expected '${GPG_FINGERPRINT}'" >&2
             exit 1
           fi
+          gpg --batch --yes --output "${GNUPGHOME}/trusted.gpg" --export "${GPG_FINGERPRINT}"
 
-          GPG_STATUS="$(gpg --batch --status-fd 1 --verify "${SIGFILE}" "${TARBALL}")"
-          echo "${GPG_STATUS}"
-          if ! printf '%s\n' "${GPG_STATUS}" | awk -v fp="${GPG_FINGERPRINT}" '
-            $1 == "[GNUPG:]" && $2 == "VALIDSIG" && (toupper($3) == fp || toupper($12) == fp) { ok = 1 }
-            END { exit(ok ? 0 : 1) }
-          '; then
-            echo "ERROR: OpenPGP VALIDSIG check failed for pinned fingerprint ${GPG_FINGERPRINT}" >&2
+          # Strict gpgv verification: require exactly 1 NEWSIG, 1 GOODSIG, 1 VALIDSIG matching
+          # the pinned primary fingerprint with SHA-256 (8) or SHA-512 (10), and ZERO
+          # expired/revoked/bad/error statuses.
+          STATUS_FILE="${GNUPGHOME}/gpgv.status"
+          gpgv --keyring "${GNUPGHOME}/trusted.gpg" --status-fd 3 "${SIGFILE}" "${TARBALL}" 3>"${STATUS_FILE}"
+          cat "${STATUS_FILE}"
+          if ! awk -v fp="${GPG_FINGERPRINT}" '
+            $1 == "[GNUPG:]" && $2 == "NEWSIG" { n++ }
+            $1 == "[GNUPG:]" && $2 == "GOODSIG" { g++ }
+            $1 == "[GNUPG:]" && $2 == "VALIDSIG" && (toupper($12) == fp || ($12 == "" && toupper($3) == fp)) && ($10 == 8 || $10 == 10) { v++ }
+            $1 == "[GNUPG:]" && $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|KEYEXPIRED|KEYREVOKED|NO_PUBKEY|FAILURE)$/ { b++ }
+            END { exit !(n == 1 && g == 1 && v == 1 && b == 0) }
+          ' "${STATUS_FILE}"; then
+            echo "ERROR: strict OpenPGP gpgv check failed for pinned fingerprint ${GPG_FINGERPRINT}" >&2
             exit 1
           fi
-          echo "OK: OpenPGP signature verified against pinned NLnet Labs key ${GPG_FINGERPRINT}"
+          echo "OK: strict OpenPGP signature verified against pinned NLnet Labs key ${GPG_FINGERPRINT}"
+
+          # Pre-validate tarball entries: every entry must live strictly under unbound-${UPSTREAM_VERSION}/.
+          BAD_PATHS="$(tar -tzf "${TARBALL}" | awk -v pfx="unbound-${UPSTREAM_VERSION}/" '
+            index($0, pfx) != 1 || $0 ~ /(^|\/)\.\.(\/|$)/ || $0 ~ /^\// { print }
+          ' || true)"
+          if [[ -n "${BAD_PATHS}" ]]; then
+            echo "ERROR: tarball contains unexpected or unsafe paths: ${BAD_PATHS}" >&2
+            exit 1
+          fi
 
           {
             echo "upstream_version=${UPSTREAM_VERSION}"
@@ -305,12 +369,13 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            arch_cflags: "-fcf-protection=full"
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            arch_cflags: "-mbranch-protection=standard"
     runs-on: ${{ matrix.runner }}
     container:
-      # Digest-pinned Debian Bookworm toolchain (glibc 2.36, OpenSSL 3.0) — zero apt-get calls.
-      image: public.ecr.aws/docker/library/rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+      image: ${{ needs.gate.outputs.build_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -325,6 +390,7 @@ jobs:
       - name: Build deterministic hardened Unbound binary (glibc <= 2.36, OpenSSL 3.0 ABI)
         env:
           TARGET: ${{ matrix.target }}
+          ARCH_CFLAGS: ${{ matrix.arch_cflags }}
           VERSION: ${{ needs.gate.outputs.version }}
           SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
           UPSTREAM_VERSION: ${{ needs.gate.outputs.upstream_version }}
@@ -332,9 +398,9 @@ jobs:
           BINARY_NAME: ${{ inputs.binary_name }}
         run: |
           set -euo pipefail
+          umask 022
           export LC_ALL=C
           export TZ=UTC
-          export ZERO_AR_DATE=1
           export SOURCE_DATE_EPOCH
 
           gcc --version | sed -n '1p'
@@ -342,16 +408,17 @@ jobs:
           openssl version
 
           TARBALL="${GITHUB_WORKSPACE}/verified-source/unbound-${UPSTREAM_VERSION}.tar.gz"
-          echo "${TARBALL_SHA256}  ${TARBALL}" | sha256sum -c -
+          printf '%s  %s\n' "${TARBALL_SHA256}" "${TARBALL}" | sha256sum -c -
 
           BUILD_ROOT="${GITHUB_WORKSPACE}/unbound-build-src"
           rm -rf "${BUILD_ROOT}"
           mkdir -p "${BUILD_ROOT}"
-          tar -xzf "${TARBALL}" -C "${BUILD_ROOT}"
+          tar --no-same-owner --no-same-permissions -xzf "${TARBALL}" -C "${BUILD_ROOT}"
           SRC_DIR="${BUILD_ROOT}/unbound-${UPSTREAM_VERSION}"
           test -f "${SRC_DIR}/configure"
+          test -f "${SRC_DIR}/LICENSE" && test ! -L "${SRC_DIR}/LICENSE"
 
-          export CFLAGS="-O2 -g0 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -ffile-prefix-map=${BUILD_ROOT}=/src -frandom-seed=arkavo-unbound"
+          export CFLAGS="-O2 -g0 -fPIC -fstack-protector-strong -fstack-clash-protection ${ARCH_CFLAGS} -D_FORTIFY_SOURCE=2 -ffile-prefix-map=${BUILD_ROOT}=/src -frandom-seed=arkavo-unbound"
           export LDFLAGS="-Wl,-z,relro,-z,now -Wl,--build-id=sha1"
 
           (
@@ -392,9 +459,13 @@ jobs:
           test -f "${BIN_PATH}"
           strip --strip-unneeded "${BIN_PATH}"
 
-          # 1. Verify PIE (ET_DYN).
+          # 1. Verify PIE (ET_DYN + DF_1_PIE + PT_INTERP).
           readelf -h "${BIN_PATH}" | grep -qE 'Type:[[:space:]]+DYN' \
-            || { echo "ERROR: binary is not PIE (ET_DYN)" >&2; exit 1; }
+            || { echo "ERROR: binary is not ET_DYN" >&2; exit 1; }
+          readelf -d "${BIN_PATH}" | grep -qE '\(FLAGS_1\).*PIE' \
+            || { echo "ERROR: binary missing DF_1_PIE flag" >&2; exit 1; }
+          readelf -l "${BIN_PATH}" | grep -q 'INTERP' \
+            || { echo "ERROR: binary missing PT_INTERP" >&2; exit 1; }
 
           # 2. Verify Full RELRO + BIND_NOW.
           readelf -l "${BIN_PATH}" | grep -q 'GNU_RELRO' \
@@ -402,7 +473,13 @@ jobs:
           readelf -d "${BIN_PATH}" | grep -qE 'BIND_NOW|\(FLAGS_1\).*NOW' \
             || { echo "ERROR: binary missing BIND_NOW" >&2; exit 1; }
 
-          # 3. Verify strict minimal NEEDED shared libraries (compatible with distroless cc-debian13).
+          # 3. Verify no build workspace path leaked into binary.
+          if grep -aqF -- "${GITHUB_WORKSPACE}" "${BIN_PATH}"; then
+            echo "ERROR: build workspace path leaked into compiled binary" >&2
+            exit 1
+          fi
+
+          # 4. Verify strict minimal NEEDED shared libraries (compatible with distroless cc-debian13).
           echo "=== Dynamic NEEDED libraries ==="
           NEEDED_LIBS="$(readelf -d "${BIN_PATH}" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' | sort -u)"
           printf '%s\n' "${NEEDED_LIBS}"
@@ -417,21 +494,21 @@ jobs:
             esac
           done <<< "${NEEDED_LIBS}"
 
-          # 4. Enforce glibc <= 2.36 compatibility.
+          # 5. Enforce glibc <= 2.36 compatibility.
           BAD_GLIBC="$(readelf -V "${BIN_PATH}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '$2 > 2 || ($2 == 2 && $3 > 36)' || true)"
           if [[ -n "${BAD_GLIBC}" ]]; then
             echo "ERROR: binary links against glibc > 2.36: ${BAD_GLIBC}" >&2
             exit 1
           fi
 
-          # 5. Enforce OpenSSL 3.0 ABI compatibility (forward-compatible with Debian 13 libssl3t64).
+          # 6. Enforce OpenSSL 3.0 ABI compatibility (forward-compatible with Debian 13 libssl3t64).
           BAD_OPENSSL="$(readelf -V "${BIN_PATH}" | grep -oE 'OPENSSL_[0-9]+\.[0-9]+\.[0-9]+' | sort -u | awk -F'[_.]' '$2 > 3 || ($2 == 3 && $3 > 0)' || true)"
           if [[ -n "${BAD_OPENSSL}" ]]; then
             echo "ERROR: binary links against OpenSSL > 3.0 ABI: ${BAD_OPENSSL}" >&2
             exit 1
           fi
 
-          # 6. Native smoke test: verify version, mini-event, and OpenSSL linkage.
+          # 7. Native smoke test: verify version, mini-event, and OpenSSL linkage.
           echo "=== unbound -V ==="
           VER_OUT="$("${BIN_PATH}" -V)"
           printf '%s\n' "${VER_OUT}"
@@ -446,22 +523,21 @@ jobs:
           rm -rf "${OUT_DIR}"
           mkdir -p "${OUT_DIR}"
 
-          cp "${BIN_PATH}" "${OUT_DIR}/${BINARY_NAME}-${TARGET}"
-          chmod 0755 "${OUT_DIR}/${BINARY_NAME}-${TARGET}"
+          cp -- "${BIN_PATH}" "${OUT_DIR}/${BINARY_NAME}-${TARGET}"
+          chmod 0755 -- "${OUT_DIR}/${BINARY_NAME}-${TARGET}"
 
           STAGE="/tmp/stage-${BINARY_NAME}"
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}"
-          cp "${BIN_PATH}" "${STAGE}/${BINARY_NAME}"
-          chmod 0755 "${STAGE}/${BINARY_NAME}"
-          if [[ -f "${SRC_DIR}/LICENSE" ]]; then
-            cp "${SRC_DIR}/LICENSE" "${STAGE}/LICENSE.unbound"
-            chmod 0644 "${STAGE}/LICENSE.unbound"
-          fi
+          chmod 0755 "${STAGE}"
+          cp -- "${BIN_PATH}" "${STAGE}/${BINARY_NAME}"
+          chmod 0755 -- "${STAGE}/${BINARY_NAME}"
+          cp -- "${SRC_DIR}/LICENSE" "${STAGE}/LICENSE.unbound"
+          chmod 0644 -- "${STAGE}/LICENSE.unbound"
           for doc in LICENSE NOTICE; do
-            if [[ -f "${GITHUB_WORKSPACE}/${doc}" ]]; then
-              cp "${GITHUB_WORKSPACE}/${doc}" "${STAGE}/${doc}"
-              chmod 0644 "${STAGE}/${doc}"
+            if [[ -f "${GITHUB_WORKSPACE}/${doc}" && ! -L "${GITHUB_WORKSPACE}/${doc}" ]]; then
+              cp -- "${GITHUB_WORKSPACE}/${doc}" "${STAGE}/${doc}"
+              chmod 0644 -- "${STAGE}/${doc}"
             fi
           done
           tar --sort=name \
@@ -471,7 +547,7 @@ jobs:
             | gzip -n -9 > "${OUT_DIR}/${BINARY_NAME}-${VERSION}-${TARGET}.tar.gz"
           rm -rf "${STAGE}"
 
-          (cd "${OUT_DIR}" && LC_ALL=C sha256sum *)
+          (cd "${OUT_DIR}" && LC_ALL=C sha256sum -- *)
 
       - name: Upload built artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -480,22 +556,17 @@ jobs:
           path: release-dist/*
           if-no-files-found: error
 
-  rebuild-verify:
-    name: Independent Reproducibility Check (${{ matrix.target }})
+  rebuild-verify-amd64:
+    name: Independent Reproducibility Check (x86_64-unknown-linux-gnu)
     needs: [gate, build]
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     container:
-      image: public.ecr.aws/docker/library/rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+      image: ${{ needs.gate.outputs.build_image }}
+    outputs:
+      bin_sha256: ${{ steps.verify.outputs.bin_sha256 }}
+      tgz_sha256: ${{ steps.verify.outputs.tgz_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -508,15 +579,17 @@ jobs:
           name: verified-source
           path: verified-source
 
-      - name: Download original build artifacts
+      - name: Download original amd64 artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-${{ matrix.target }}
+          name: release-x86_64-unknown-linux-gnu
           path: orig-dist
 
-      - name: Rebuild from distinct directory depth and diff SHA-256 bit-for-bit
+      - name: Rebuild amd64 from distinct directory depth, diff bit-for-bit, and export verified digests
+        id: verify
         env:
-          TARGET: ${{ matrix.target }}
+          TARGET: x86_64-unknown-linux-gnu
+          ARCH_CFLAGS: "-fcf-protection=full"
           VERSION: ${{ needs.gate.outputs.version }}
           SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
           UPSTREAM_VERSION: ${{ needs.gate.outputs.upstream_version }}
@@ -524,22 +597,22 @@ jobs:
           BINARY_NAME: ${{ inputs.binary_name }}
         run: |
           set -euo pipefail
+          umask 022
           export LC_ALL=C
           export TZ=UTC
-          export ZERO_AR_DATE=1
           export SOURCE_DATE_EPOCH
 
           TARBALL="${GITHUB_WORKSPACE}/verified-source/unbound-${UPSTREAM_VERSION}.tar.gz"
-          echo "${TARBALL_SHA256}  ${TARBALL}" | sha256sum -c -
+          printf '%s  %s\n' "${TARBALL_SHA256}" "${TARBALL}" | sha256sum -c -
 
-          # Deliberately unpack into a deeper distinct directory path to prove -ffile-prefix-map.
           BUILD_ROOT="${GITHUB_WORKSPACE}/repro-alt/nested/src-tree"
           rm -rf "${BUILD_ROOT}"
           mkdir -p "${BUILD_ROOT}"
-          tar -xzf "${TARBALL}" -C "${BUILD_ROOT}"
+          tar --no-same-owner --no-same-permissions -xzf "${TARBALL}" -C "${BUILD_ROOT}"
           SRC_DIR="${BUILD_ROOT}/unbound-${UPSTREAM_VERSION}"
+          test -f "${SRC_DIR}/LICENSE" && test ! -L "${SRC_DIR}/LICENSE"
 
-          export CFLAGS="-O2 -g0 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -ffile-prefix-map=${BUILD_ROOT}=/src -frandom-seed=arkavo-unbound"
+          export CFLAGS="-O2 -g0 -fPIC -fstack-protector-strong -fstack-clash-protection ${ARCH_CFLAGS} -D_FORTIFY_SOURCE=2 -ffile-prefix-map=${BUILD_ROOT}=/src -frandom-seed=arkavo-unbound"
           export LDFLAGS="-Wl,-z,relro,-z,now -Wl,--build-id=sha1"
 
           (
@@ -583,79 +656,221 @@ jobs:
           rm -rf "${REBUILD_DIR}"
           mkdir -p "${REBUILD_DIR}"
 
-          cp "${BIN_PATH}" "${REBUILD_DIR}/${BINARY_NAME}-${TARGET}"
-          chmod 0755 "${REBUILD_DIR}/${BINARY_NAME}-${TARGET}"
+          BIN_FILE="${BINARY_NAME}-${TARGET}"
+          TGZ_FILE="${BINARY_NAME}-${VERSION}-${TARGET}.tar.gz"
+          cp -- "${BIN_PATH}" "${REBUILD_DIR}/${BIN_FILE}"
+          chmod 0755 -- "${REBUILD_DIR}/${BIN_FILE}"
 
           STAGE="/tmp/stage-re-${BINARY_NAME}"
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}"
-          cp "${BIN_PATH}" "${STAGE}/${BINARY_NAME}"
-          chmod 0755 "${STAGE}/${BINARY_NAME}"
-          if [[ -f "${SRC_DIR}/LICENSE" ]]; then
-            cp "${SRC_DIR}/LICENSE" "${STAGE}/LICENSE.unbound"
-            chmod 0644 "${STAGE}/LICENSE.unbound"
-          fi
+          chmod 0755 "${STAGE}"
+          cp -- "${BIN_PATH}" "${STAGE}/${BINARY_NAME}"
+          chmod 0755 -- "${STAGE}/${BINARY_NAME}"
+          cp -- "${SRC_DIR}/LICENSE" "${STAGE}/LICENSE.unbound"
+          chmod 0644 -- "${STAGE}/LICENSE.unbound"
           REPO_ROOT="${GITHUB_WORKSPACE}/rebuild-alt-repo"
           for doc in LICENSE NOTICE; do
-            if [[ -f "${REPO_ROOT}/${doc}" ]]; then
-              cp "${REPO_ROOT}/${doc}" "${STAGE}/${doc}"
-              chmod 0644 "${STAGE}/${doc}"
+            if [[ -f "${REPO_ROOT}/${doc}" && ! -L "${REPO_ROOT}/${doc}" ]]; then
+              cp -- "${REPO_ROOT}/${doc}" "${STAGE}/${doc}"
+              chmod 0644 -- "${STAGE}/${doc}"
             fi
           done
           tar --sort=name \
             --mtime="@${SOURCE_DATE_EPOCH}" \
             --owner=0 --group=0 --numeric-owner \
             -C "${STAGE}" -cf - . \
-            | gzip -n -9 > "${REBUILD_DIR}/${BINARY_NAME}-${VERSION}-${TARGET}.tar.gz"
+            | gzip -n -9 > "${REBUILD_DIR}/${TGZ_FILE}"
           rm -rf "${STAGE}"
 
-          (cd "${GITHUB_WORKSPACE}/orig-dist" && LC_ALL=C sha256sum *) > /tmp/orig.sha256
-          (cd "${REBUILD_DIR}" && LC_ALL=C sha256sum *) > /tmp/rebuild.sha256
-          echo "=== Original build ==="
-          cat /tmp/orig.sha256
-          echo "=== Independent rebuild ==="
-          cat /tmp/rebuild.sha256
+          (cd "${GITHUB_WORKSPACE}/orig-dist" && LC_ALL=C sha256sum -- *) > /tmp/orig.sha256
+          (cd "${REBUILD_DIR}" && LC_ALL=C sha256sum -- *) > /tmp/rebuild.sha256
           diff -u /tmp/orig.sha256 /tmp/rebuild.sha256
-          echo "OK: bit-for-bit reproducibility verified for ${TARGET}"
+
+          BIN_SHA="$(sha256sum -- "${REBUILD_DIR}/${BIN_FILE}" | awk '{print $1}')"
+          TGZ_SHA="$(sha256sum -- "${REBUILD_DIR}/${TGZ_FILE}" | awk '{print $1}')"
+          echo "bin_sha256=${BIN_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "tgz_sha256=${TGZ_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "OK: bit-for-bit reproducibility verified for ${TARGET} (bin=${BIN_SHA})"
+
+  rebuild-verify-arm64:
+    name: Independent Reproducibility Check (aarch64-unknown-linux-gnu)
+    needs: [gate, build]
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: ${{ needs.gate.outputs.build_image }}
+    outputs:
+      bin_sha256: ${{ steps.verify.outputs.bin_sha256 }}
+      tgz_sha256: ${{ steps.verify.outputs.tgz_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rebuild-alt-repo
+          persist-credentials: false
+
+      - name: Download verified source tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-source
+          path: verified-source
+
+      - name: Download original arm64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: orig-dist
+
+      - name: Rebuild arm64 from distinct directory depth, diff bit-for-bit, and export verified digests
+        id: verify
+        env:
+          TARGET: aarch64-unknown-linux-gnu
+          ARCH_CFLAGS: "-mbranch-protection=standard"
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
+          UPSTREAM_VERSION: ${{ needs.gate.outputs.upstream_version }}
+          TARBALL_SHA256: ${{ needs.gate.outputs.tarball_sha256 }}
+          BINARY_NAME: ${{ inputs.binary_name }}
+        run: |
+          set -euo pipefail
+          umask 022
+          export LC_ALL=C
+          export TZ=UTC
+          export SOURCE_DATE_EPOCH
+
+          TARBALL="${GITHUB_WORKSPACE}/verified-source/unbound-${UPSTREAM_VERSION}.tar.gz"
+          printf '%s  %s\n' "${TARBALL_SHA256}" "${TARBALL}" | sha256sum -c -
+
+          BUILD_ROOT="${GITHUB_WORKSPACE}/repro-alt/nested/src-tree"
+          rm -rf "${BUILD_ROOT}"
+          mkdir -p "${BUILD_ROOT}"
+          tar --no-same-owner --no-same-permissions -xzf "${TARBALL}" -C "${BUILD_ROOT}"
+          SRC_DIR="${BUILD_ROOT}/unbound-${UPSTREAM_VERSION}"
+          test -f "${SRC_DIR}/LICENSE" && test ! -L "${SRC_DIR}/LICENSE"
+
+          export CFLAGS="-O2 -g0 -fPIC -fstack-protector-strong -fstack-clash-protection ${ARCH_CFLAGS} -D_FORTIFY_SOURCE=2 -ffile-prefix-map=${BUILD_ROOT}=/src -frandom-seed=arkavo-unbound"
+          export LDFLAGS="-Wl,-z,relro,-z,now -Wl,--build-id=sha1"
+
+          (
+            cd "${SRC_DIR}"
+            ./configure \
+              --enable-pie \
+              --enable-relro-now \
+              --disable-shared \
+              --disable-rpath \
+              --disable-flto \
+              --disable-gost \
+              --disable-dsa \
+              --with-ssl=/usr \
+              --with-libevent=no \
+              --with-libhiredis=no \
+              --with-libnghttp2=no \
+              --with-libngtcp2=no \
+              --without-pythonmodule \
+              --without-pyunbound \
+              --without-dynlibmodule \
+              --disable-systemd \
+              --disable-dnstap \
+              --disable-dnscrypt \
+              --disable-cachedb \
+              --disable-ipsecmod \
+              --disable-ipset \
+              --with-pthreads \
+              --with-conf-file=/etc/unbound/unbound.conf \
+              --with-run-dir=/var/lib/unbound \
+              --with-chroot-dir= \
+              --with-pidfile= \
+              --with-rootkey-file=/etc/unbound/root.key \
+              --with-username=
+            make -j1 unbound
+          )
+
+          BIN_PATH="${SRC_DIR}/unbound"
+          strip --strip-unneeded "${BIN_PATH}"
+
+          REBUILD_DIR="${GITHUB_WORKSPACE}/rebuild-dist"
+          rm -rf "${REBUILD_DIR}"
+          mkdir -p "${REBUILD_DIR}"
+
+          BIN_FILE="${BINARY_NAME}-${TARGET}"
+          TGZ_FILE="${BINARY_NAME}-${VERSION}-${TARGET}.tar.gz"
+          cp -- "${BIN_PATH}" "${REBUILD_DIR}/${BIN_FILE}"
+          chmod 0755 -- "${REBUILD_DIR}/${BIN_FILE}"
+
+          STAGE="/tmp/stage-re-${BINARY_NAME}"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+          chmod 0755 "${STAGE}"
+          cp -- "${BIN_PATH}" "${STAGE}/${BINARY_NAME}"
+          chmod 0755 -- "${STAGE}/${BINARY_NAME}"
+          cp -- "${SRC_DIR}/LICENSE" "${STAGE}/LICENSE.unbound"
+          chmod 0644 -- "${STAGE}/LICENSE.unbound"
+          REPO_ROOT="${GITHUB_WORKSPACE}/rebuild-alt-repo"
+          for doc in LICENSE NOTICE; do
+            if [[ -f "${REPO_ROOT}/${doc}" && ! -L "${REPO_ROOT}/${doc}" ]]; then
+              cp -- "${REPO_ROOT}/${doc}" "${STAGE}/${doc}"
+              chmod 0644 -- "${STAGE}/${doc}"
+            fi
+          done
+          tar --sort=name \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            --owner=0 --group=0 --numeric-owner \
+            -C "${STAGE}" -cf - . \
+            | gzip -n -9 > "${REBUILD_DIR}/${TGZ_FILE}"
+          rm -rf "${STAGE}"
+
+          (cd "${GITHUB_WORKSPACE}/orig-dist" && LC_ALL=C sha256sum -- *) > /tmp/orig.sha256
+          (cd "${REBUILD_DIR}" && LC_ALL=C sha256sum -- *) > /tmp/rebuild.sha256
+          diff -u /tmp/orig.sha256 /tmp/rebuild.sha256
+
+          BIN_SHA="$(sha256sum -- "${REBUILD_DIR}/${BIN_FILE}" | awk '{print $1}')"
+          TGZ_SHA="$(sha256sum -- "${REBUILD_DIR}/${TGZ_FILE}" | awk '{print $1}')"
+          echo "bin_sha256=${BIN_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "tgz_sha256=${TGZ_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "OK: bit-for-bit reproducibility verified for ${TARGET} (bin=${BIN_SHA})"
 
   sbom:
     name: Generate CycloneDX + SPDX SBOMs
-    needs: [gate, build]
+    needs: [gate, rebuild-verify-amd64, rebuild-verify-arm64]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      cdx_sha256: ${{ steps.gen.outputs.cdx_sha256 }}
+      spdx_sha256: ${{ steps.gen.outputs.spdx_sha256 }}
     steps:
-      - name: Download built release artifacts for digest binding
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-*
-          path: sbom-in
-          merge-multiple: true
-
-      - name: Generate deterministic CycloneDX 1.5 and SPDX 2.3 JSON SBOMs
+      - name: Generate deterministic CycloneDX 1.5 and SPDX 2.3 JSON SBOMs from verified digests
+        id: gen
         env:
           RELEASE_NAME: ${{ inputs.release_name }}
           BINARY_NAME: ${{ inputs.binary_name }}
           VERSION: ${{ needs.gate.outputs.version }}
           SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
+          BUILD_IMAGE: ${{ needs.gate.outputs.build_image }}
           UPSTREAM_VERSION: ${{ needs.gate.outputs.upstream_version }}
           TARBALL_URL: ${{ needs.gate.outputs.tarball_url }}
           TARBALL_SHA256: ${{ needs.gate.outputs.tarball_sha256 }}
           GPG_FINGERPRINT: ${{ needs.gate.outputs.gpg_fingerprint }}
           UPSTREAM_LICENSE: ${{ needs.gate.outputs.upstream_license }}
+          AMD64_BIN_SHA: ${{ needs.rebuild-verify-amd64.outputs.bin_sha256 }}
+          AMD64_TGZ_SHA: ${{ needs.rebuild-verify-amd64.outputs.tgz_sha256 }}
+          ARM64_BIN_SHA: ${{ needs.rebuild-verify-arm64.outputs.bin_sha256 }}
+          ARM64_TGZ_SHA: ${{ needs.rebuild-verify-arm64.outputs.tgz_sha256 }}
           REPO: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           mkdir -p sbom-out
-          python3 - <<'PY'
-          import datetime, hashlib, json, os, pathlib, uuid
+          python3 -I - <<'PY'
+          import datetime, hashlib, json, os, pathlib, urllib.parse, uuid
 
           release_name = os.environ["RELEASE_NAME"]
           binary_name = os.environ["BINARY_NAME"]
           version = os.environ["VERSION"]
           epoch = int(os.environ["SOURCE_DATE_EPOCH"])
           timestamp = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          build_img = os.environ["BUILD_IMAGE"]
           up_ver = os.environ["UPSTREAM_VERSION"]
           tarball_url = os.environ["TARBALL_URL"]
           tarball_sha256 = os.environ["TARBALL_SHA256"]
@@ -663,24 +878,77 @@ jobs:
           up_license = os.environ["UPSTREAM_LICENSE"]
           repo = os.environ["REPO"]
           commit_sha = os.environ["COMMIT_SHA"]
-          build_img = os.environ["BUILD_CONTAINER_IMAGE"]
 
-          in_dir = pathlib.Path("sbom-in")
-          bin_digests = {}
-          for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
-              p = in_dir / f"{binary_name}-{target}"
-              if not p.is_file():
-                  raise SystemExit(f"ERROR: missing built binary {p}")
-              bin_digests[target] = hashlib.sha256(p.read_bytes()).hexdigest()
+          shipped = [
+              (f"{binary_name}-x86_64-unknown-linux-gnu", "application", os.environ["AMD64_BIN_SHA"], "x86_64"),
+              (f"{binary_name}-{version}-x86_64-unknown-linux-gnu.tar.gz", "file", os.environ["AMD64_TGZ_SHA"], "x86_64"),
+              (f"{binary_name}-aarch64-unknown-linux-gnu", "application", os.environ["ARM64_BIN_SHA"], "aarch64"),
+              (f"{binary_name}-{version}-aarch64-unknown-linux-gnu.tar.gz", "file", os.environ["ARM64_TGZ_SHA"], "aarch64"),
+          ]
 
-          # Deterministic serial UUID derived from repository + commit + upstream SHA-256.
           serial_uuid = uuid.uuid5(
               uuid.NAMESPACE_URL,
               f"https://github.com/{repo}@{commit_sha}:{release_name}:{version}:{tarball_sha256}",
           )
 
-          unbound_purl = f"pkg:generic/nlnetlabs/unbound@{up_ver}?download_url={tarball_url}&checksum=sha256:{tarball_sha256}"
+          encoded_url = urllib.parse.quote(tarball_url, safe="")
+          unbound_purl = f"pkg:generic/nlnetlabs/unbound@{up_ver}?download_url={encoded_url}&checksum=sha256:{tarball_sha256}"
           unbound_cpe = f"cpe:2.3:a:nlnetlabs:unbound:{up_ver}:*:*:*:*:*:*:*"
+          root_ref = f"release:{release_name}:{version}"
+
+          cdx_components = [
+              {
+                  "type": "application",
+                  "bom-ref": "upstream-nlnetlabs-unbound",
+                  "name": "unbound",
+                  "group": "nlnetlabs",
+                  "version": up_ver,
+                  "cpe": unbound_cpe,
+                  "purl": unbound_purl,
+                  "licenses": [{"license": {"id": up_license}}],
+                  "hashes": [{"alg": "SHA-256", "content": tarball_sha256}],
+                  "externalReferences": [
+                      {"type": "distribution", "url": tarball_url},
+                      {"type": "website", "url": "https://nlnetlabs.nl/projects/unbound/about/"},
+                  ],
+                  "properties": [
+                      {"name": "nlnetlabs:openpgp-fingerprint", "value": gpg_fp},
+                  ],
+              },
+              {
+                  "type": "library",
+                  "bom-ref": "runtime-libc6",
+                  "name": "libc6",
+                  "purl": "pkg:deb/debian/libc6?distro=debian-13",
+                  "scope": "required",
+                  "description": "Dynamically linked GNU C Library provided by runtime image (libc.so.6, ABI floor <= GLIBC_2.36)",
+              },
+              {
+                  "type": "library",
+                  "bom-ref": "runtime-libssl3t64",
+                  "name": "libssl3t64",
+                  "purl": "pkg:deb/debian/libssl3t64?distro=debian-13",
+                  "scope": "required",
+                  "description": "Dynamically linked OpenSSL 3.x provided by runtime image (libssl.so.3, libcrypto.so.3, ABI floor <= OPENSSL_3.0.0)",
+              },
+          ]
+          artifact_refs = []
+          for fname, ctype, digest, arch in shipped:
+              ref = f"artifact:{fname}"
+              artifact_refs.append(ref)
+              cdx_components.append(
+                  {
+                      "type": ctype,
+                      "bom-ref": ref,
+                      "name": fname,
+                      "version": version,
+                      "hashes": [{"alg": "SHA-256", "content": digest}],
+                      "licenses": [{"license": {"id": up_license}}],
+                      "properties": [
+                          {"name": "arkavo:target-arch", "value": arch},
+                      ],
+                  }
+              )
 
           cdx = {
               "bomFormat": "CycloneDX",
@@ -691,74 +959,134 @@ jobs:
                   "timestamp": timestamp,
                   "component": {
                       "type": "application",
-                      "bom-ref": f"pkg:github/{repo}@{version}",
+                      "bom-ref": root_ref,
                       "name": release_name,
                       "version": version,
-                      "purl": f"pkg:github/{repo}@{version}",
                       "licenses": [{"license": {"id": up_license}}],
                       "properties": [
+                          {"name": "arkavo:source-repo", "value": repo},
                           {"name": "arkavo:source-commit", "value": commit_sha},
                           {"name": "arkavo:build-container", "value": build_img},
-                          {"name": "arkavo:binary-sha256:x86_64-unknown-linux-gnu", "value": bin_digests["x86_64-unknown-linux-gnu"]},
-                          {"name": "arkavo:binary-sha256:aarch64-unknown-linux-gnu", "value": bin_digests["aarch64-unknown-linux-gnu"]},
                       ],
                   },
               },
-              "components": [
-                  {
-                      "type": "application",
-                      "bom-ref": "upstream-nlnetlabs-unbound",
-                      "name": "unbound",
-                      "group": "nlnetlabs",
-                      "version": up_ver,
-                      "cpe": unbound_cpe,
-                      "purl": unbound_purl,
-                      "licenses": [{"license": {"id": up_license}}],
-                      "hashes": [{"alg": "SHA-256", "content": tarball_sha256}],
-                      "externalReferences": [
-                          {"type": "distribution", "url": tarball_url},
-                          {"type": "website", "url": "https://nlnetlabs.nl/projects/unbound/about/"},
-                      ],
-                      "properties": [
-                          {"name": "nlnetlabs:openpgp-fingerprint", "value": gpg_fp},
-                      ],
-                  },
-                  {
-                      "type": "library",
-                      "bom-ref": "runtime-glibc",
-                      "name": "glibc",
-                      "version": "<=2.36-abi",
-                      "description": "Dynamically linked GNU C Library (libc.so.6, ABI floor <= GLIBC_2.36)",
-                  },
-                  {
-                      "type": "library",
-                      "bom-ref": "runtime-openssl",
-                      "name": "openssl",
-                      "version": "3.0-abi",
-                      "description": "Dynamically linked OpenSSL 3.x (libssl.so.3, libcrypto.so.3, ABI floor <= OPENSSL_3.0.0)",
-                  },
-              ],
+              "components": cdx_components,
               "dependencies": [
                   {
-                      "ref": f"pkg:github/{repo}@{version}",
-                      "dependsOn": [
+                      "ref": root_ref,
+                      "dependsOn": artifact_refs + [
                           "upstream-nlnetlabs-unbound",
-                          "runtime-glibc",
-                          "runtime-openssl",
+                          "runtime-libc6",
+                          "runtime-libssl3t64",
                       ],
                   }
               ],
           }
 
           cdx_path = pathlib.Path(f"sbom-out/{release_name}-{version}.cdx.json")
-          cdx_path.write_text(json.dumps(cdx, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          cdx_bytes = (json.dumps(cdx, indent=2, sort_keys=True) + "\n").encode("utf-8")
+          cdx_path.write_bytes(cdx_bytes)
+
+          # SPDX 2.3 §6.5 forbids '#' in documentNamespace; use '/<uuid>' instead.
+          spdx_packages = [
+              {
+                  "SPDXID": "SPDXRef-Package-arkavo-unbound",
+                  "name": release_name,
+                  "versionInfo": version,
+                  "downloadLocation": f"https://github.com/{repo}/releases/tag/{version}",
+                  "filesAnalyzed": False,
+                  "licenseConcluded": up_license,
+                  "licenseDeclared": up_license,
+                  "comment": f"Build container: {build_img}; commit: {commit_sha}",
+              },
+              {
+                  "SPDXID": "SPDXRef-Package-nlnetlabs-unbound",
+                  "name": "unbound",
+                  "versionInfo": up_ver,
+                  "supplier": "Organization: NLnet Labs",
+                  "downloadLocation": tarball_url,
+                  "filesAnalyzed": False,
+                  "checksums": [{"algorithm": "SHA256", "checksumValue": tarball_sha256}],
+                  "licenseConcluded": up_license,
+                  "licenseDeclared": up_license,
+                  "externalRefs": [
+                      {"referenceCategory": "SECURITY", "referenceType": "cpe23Type", "referenceLocator": unbound_cpe},
+                      {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": unbound_purl},
+                  ],
+                  "comment": f"Verified OpenPGP primary key fingerprint: {gpg_fp}",
+              },
+              {
+                  "SPDXID": "SPDXRef-Package-runtime-libc6",
+                  "name": "libc6",
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "externalRefs": [
+                      {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:deb/debian/libc6?distro=debian-13"},
+                  ],
+                  "comment": "Runtime-provided dynamic dependency (ABI floor <= GLIBC_2.36)",
+              },
+              {
+                  "SPDXID": "SPDXRef-Package-runtime-libssl3t64",
+                  "name": "libssl3t64",
+                  "downloadLocation": "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "externalRefs": [
+                      {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:deb/debian/libssl3t64?distro=debian-13"},
+                  ],
+                  "comment": "Runtime-provided dynamic dependency (ABI floor <= OPENSSL_3.0.0)",
+              },
+          ]
+          spdx_rels = [
+              {
+                  "spdxElementId": "SPDXRef-DOCUMENT",
+                  "relationshipType": "DESCRIBES",
+                  "relatedSpdxElement": "SPDXRef-Package-arkavo-unbound",
+              },
+              {
+                  "spdxElementId": "SPDXRef-Package-arkavo-unbound",
+                  "relationshipType": "GENERATED_FROM",
+                  "relatedSpdxElement": "SPDXRef-Package-nlnetlabs-unbound",
+              },
+              {
+                  "spdxElementId": "SPDXRef-Package-arkavo-unbound",
+                  "relationshipType": "DYNAMIC_LINK",
+                  "relatedSpdxElement": "SPDXRef-Package-runtime-libc6",
+              },
+              {
+                  "spdxElementId": "SPDXRef-Package-arkavo-unbound",
+                  "relationshipType": "DYNAMIC_LINK",
+                  "relatedSpdxElement": "SPDXRef-Package-runtime-libssl3t64",
+              },
+          ]
+          for idx, (fname, _ctype, digest, arch) in enumerate(shipped):
+              spdx_id = f"SPDXRef-Artifact-{idx}"
+              spdx_packages.append(
+                  {
+                      "SPDXID": spdx_id,
+                      "name": fname,
+                      "versionInfo": version,
+                      "downloadLocation": f"https://github.com/{repo}/releases/download/{version}/{fname}",
+                      "filesAnalyzed": False,
+                      "checksums": [{"algorithm": "SHA256", "checksumValue": digest}],
+                      "licenseConcluded": up_license,
+                      "licenseDeclared": up_license,
+                      "comment": f"Target architecture: {arch}",
+                  }
+              )
+              spdx_rels.append(
+                  {
+                      "spdxElementId": "SPDXRef-Package-arkavo-unbound",
+                      "relationshipType": "CONTAINS",
+                      "relatedSpdxElement": spdx_id,
+                  }
+              )
 
           spdx = {
               "spdxVersion": "SPDX-2.3",
               "dataLicense": "CC0-1.0",
               "SPDXID": "SPDXRef-DOCUMENT",
               "name": f"{release_name}-{version}",
-              "documentNamespace": f"https://github.com/{repo}/releases/tag/{version}#{serial_uuid}",
+              "documentNamespace": f"https://github.com/{repo}/releases/tag/{version}/{serial_uuid}",
               "creationInfo": {
                   "created": timestamp,
                   "creators": [
@@ -766,50 +1094,17 @@ jobs:
                       "Tool: arkavo-org/release-workflows/unbound-release.yml",
                   ],
               },
-              "packages": [
-                  {
-                      "SPDXID": "SPDXRef-Package-arkavo-unbound",
-                      "name": release_name,
-                      "versionInfo": version,
-                      "downloadLocation": f"https://github.com/{repo}/releases/tag/{version}",
-                      "filesAnalyzed": False,
-                      "licenseConcluded": up_license,
-                      "licenseDeclared": up_license,
-                      "comment": f"Build container: {build_img}; commit: {commit_sha}",
-                  },
-                  {
-                      "SPDXID": "SPDXRef-Package-nlnetlabs-unbound",
-                      "name": "unbound",
-                      "versionInfo": up_ver,
-                      "supplier": "Organization: NLnet Labs",
-                      "downloadLocation": tarball_url,
-                      "filesAnalyzed": False,
-                      "checksums": [{"algorithm": "SHA256", "checksumValue": tarball_sha256}],
-                      "licenseConcluded": up_license,
-                      "licenseDeclared": up_license,
-                      "externalRefs": [
-                          {"referenceCategory": "SECURITY", "referenceType": "cpe23Type", "referenceLocator": unbound_cpe},
-                          {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": unbound_purl},
-                      ],
-                      "comment": f"Verified OpenPGP primary key fingerprint: {gpg_fp}",
-                  },
-              ],
-              "relationships": [
-                  {
-                      "spdxElementId": "SPDXRef-DOCUMENT",
-                      "relationshipType": "DESCRIBES",
-                      "relatedSpdxElement": "SPDXRef-Package-arkavo-unbound",
-                  },
-                  {
-                      "spdxElementId": "SPDXRef-Package-arkavo-unbound",
-                      "relationshipType": "GENERATED_FROM",
-                      "relatedSpdxElement": "SPDXRef-Package-nlnetlabs-unbound",
-                  },
-              ],
+              "packages": spdx_packages,
+              "relationships": spdx_rels,
           }
 
           spdx_path = pathlib.Path(f"sbom-out/{release_name}-{version}.spdx.json")
-          spdx_path.write_text(json.dumps(spdx, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          spdx_bytes = (json.dumps(spdx, indent=2, sort_keys=True) + "\n").encode("utf-8")
+          spdx_path.write_bytes(spdx_bytes)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"cdx_sha256={hashlib.sha256(cdx_bytes).hexdigest()}\n")
+              gh_out.write(f"spdx_sha256={hashlib.sha256(spdx_bytes).hexdigest()}\n")
           print(f"OK: generated {cdx_path} and {spdx_path} for unbound {up_ver}")
           PY
 
@@ -822,27 +1117,69 @@ jobs:
 
   dry-run-bundle:
     name: Unsigned dry-run bundle (branch only)
-    needs: [gate, build, rebuild-verify, sbom]
+    needs: [gate, rebuild-verify-amd64, rebuild-verify-arm64, sbom]
     if: needs.gate.outputs.is_tag_release != 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
-      - name: Download release and SBOM artifacts
+      - name: Download exact named amd64 artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
+          name: release-x86_64-unknown-linux-gnu
+          path: dist-amd64
 
-      - name: Compute SHA256SUMS (unsigned dry-run)
-        working-directory: dist
+      - name: Download exact named arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: dist-arm64
+
+      - name: Download exact named SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sbom
+          path: dist-sbom
+
+      - name: Verify exact file set and SHA-256 digests against trusted job outputs
+        env:
+          RELEASE_NAME: ${{ inputs.release_name }}
+          BINARY_NAME: ${{ inputs.binary_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          AMD64_BIN_SHA: ${{ needs.rebuild-verify-amd64.outputs.bin_sha256 }}
+          AMD64_TGZ_SHA: ${{ needs.rebuild-verify-amd64.outputs.tgz_sha256 }}
+          ARM64_BIN_SHA: ${{ needs.rebuild-verify-arm64.outputs.bin_sha256 }}
+          ARM64_TGZ_SHA: ${{ needs.rebuild-verify-arm64.outputs.tgz_sha256 }}
+          CDX_SHA: ${{ needs.sbom.outputs.cdx_sha256 }}
+          SPDX_SHA: ${{ needs.sbom.outputs.spdx_sha256 }}
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' | LC_ALL=C sort)
-          test "${#FILES[@]}" -gt 0
-          LC_ALL=C sha256sum "${FILES[@]}" > SHA256SUMS
-          cat SHA256SUMS
+          mkdir -p dist
+          cp -- "dist-amd64/${BINARY_NAME}-x86_64-unknown-linux-gnu" dist/
+          cp -- "dist-amd64/${BINARY_NAME}-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" dist/
+          cp -- "dist-arm64/${BINARY_NAME}-aarch64-unknown-linux-gnu" dist/
+          cp -- "dist-arm64/${BINARY_NAME}-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" dist/
+          cp -- "dist-sbom/${RELEASE_NAME}-${VERSION}.cdx.json" dist/
+          cp -- "dist-sbom/${RELEASE_NAME}-${VERSION}.spdx.json" dist/
+
+          cat > /tmp/expected.sha256 <<EOF
+          ${AMD64_BIN_SHA}  ${BINARY_NAME}-x86_64-unknown-linux-gnu
+          ${AMD64_TGZ_SHA}  ${BINARY_NAME}-${VERSION}-x86_64-unknown-linux-gnu.tar.gz
+          ${ARM64_BIN_SHA}  ${BINARY_NAME}-aarch64-unknown-linux-gnu
+          ${ARM64_TGZ_SHA}  ${BINARY_NAME}-${VERSION}-aarch64-unknown-linux-gnu.tar.gz
+          ${CDX_SHA}  ${RELEASE_NAME}-${VERSION}.cdx.json
+          ${SPDX_SHA}  ${RELEASE_NAME}-${VERSION}.spdx.json
+          EOF
+
+          (
+            cd dist
+            sha256sum -c /tmp/expected.sha256
+            mapfile -t FILES < <(LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' | LC_ALL=C sort)
+            [[ "${#FILES[@]}" -eq 6 ]]
+            LC_ALL=C sha256sum -- "${FILES[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
+          rm -f /tmp/expected.sha256
 
       - name: Upload unsigned dry-run bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -853,7 +1190,7 @@ jobs:
 
   sign-and-publish:
     name: Sign (Cosign v0.3 + SLSA L3 + SBOM Attest) & Publish Immutable Release
-    needs: [gate, build, rebuild-verify, sbom]
+    needs: [gate, rebuild-verify-amd64, rebuild-verify-arm64, sbom]
     if: needs.gate.outputs.is_tag_release == 'true' && github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     environment: release
@@ -861,7 +1198,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    # Intentionally NO actions/checkout and NO untrusted third-party actions in this privileged job.
+    # Strictly isolated signing job: no actions/checkout; only GitHub-owned actions and SHA-pinned sigstore/cosign-installer.
     steps:
       - name: Refuse to sign or overwrite if release already exists
         env:
@@ -874,21 +1211,63 @@ jobs:
             exit 1
           fi
 
-      - name: Download verified release and SBOM artifacts (exclude raw source tarball)
+      - name: Download exact named amd64 artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
+          name: release-x86_64-unknown-linux-gnu
+          path: dist-amd64
 
-      - name: Compute deterministic SHA256SUMS
-        working-directory: dist
+      - name: Download exact named arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: dist-arm64
+
+      - name: Download exact named SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sbom
+          path: dist-sbom
+
+      - name: Verify exact 6-file set and SHA-256 digests against rebuild-verify & sbom outputs
+        env:
+          RELEASE_NAME: ${{ inputs.release_name }}
+          BINARY_NAME: ${{ inputs.binary_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          AMD64_BIN_SHA: ${{ needs.rebuild-verify-amd64.outputs.bin_sha256 }}
+          AMD64_TGZ_SHA: ${{ needs.rebuild-verify-amd64.outputs.tgz_sha256 }}
+          ARM64_BIN_SHA: ${{ needs.rebuild-verify-arm64.outputs.bin_sha256 }}
+          ARM64_TGZ_SHA: ${{ needs.rebuild-verify-arm64.outputs.tgz_sha256 }}
+          CDX_SHA: ${{ needs.sbom.outputs.cdx_sha256 }}
+          SPDX_SHA: ${{ needs.sbom.outputs.spdx_sha256 }}
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' | LC_ALL=C sort)
-          test "${#FILES[@]}" -gt 0
-          LC_ALL=C sha256sum "${FILES[@]}" > SHA256SUMS
-          cat SHA256SUMS
+          mkdir -p dist
+          cp -- "dist-amd64/${BINARY_NAME}-x86_64-unknown-linux-gnu" dist/
+          cp -- "dist-amd64/${BINARY_NAME}-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" dist/
+          cp -- "dist-arm64/${BINARY_NAME}-aarch64-unknown-linux-gnu" dist/
+          cp -- "dist-arm64/${BINARY_NAME}-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" dist/
+          cp -- "dist-sbom/${RELEASE_NAME}-${VERSION}.cdx.json" dist/
+          cp -- "dist-sbom/${RELEASE_NAME}-${VERSION}.spdx.json" dist/
+
+          cat > /tmp/expected.sha256 <<EOF
+          ${AMD64_BIN_SHA}  ${BINARY_NAME}-x86_64-unknown-linux-gnu
+          ${AMD64_TGZ_SHA}  ${BINARY_NAME}-${VERSION}-x86_64-unknown-linux-gnu.tar.gz
+          ${ARM64_BIN_SHA}  ${BINARY_NAME}-aarch64-unknown-linux-gnu
+          ${ARM64_TGZ_SHA}  ${BINARY_NAME}-${VERSION}-aarch64-unknown-linux-gnu.tar.gz
+          ${CDX_SHA}  ${RELEASE_NAME}-${VERSION}.cdx.json
+          ${SPDX_SHA}  ${RELEASE_NAME}-${VERSION}.spdx.json
+          EOF
+
+          (
+            cd dist
+            sha256sum -c /tmp/expected.sha256
+            mapfile -t FILES < <(LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' | LC_ALL=C sort)
+            [[ "${#FILES[@]}" -eq 6 ]]
+            LC_ALL=C sha256sum -- "${FILES[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
+          rm -f /tmp/expected.sha256
 
       - name: Install pinned Cosign ${{ env.COSIGN_VERSION }}
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -901,8 +1280,9 @@ jobs:
           set -euo pipefail
           cosign version
           mapfile -t FILES < <(LC_ALL=C find . -maxdepth 1 -type f ! -name '*.sigstore.json' -printf '%f\n' | LC_ALL=C sort)
+          [[ "${#FILES[@]}" -eq 7 ]]
           for file in "${FILES[@]}"; do
-            cosign sign-blob --yes --bundle "${file}.sigstore.json" "${file}"
+            cosign sign-blob --yes --bundle "${file}.sigstore.json" -- "${file}"
           done
           ls -la
 
@@ -924,20 +1304,25 @@ jobs:
             dist/*.tar.gz
           sbom-path: dist/${{ inputs.release_name }}-${{ needs.gate.outputs.version }}.cdx.json
 
-      - name: Publish GitHub Release atomically (draft -> upload -> publish for Immutable Releases)
+      - name: Publish GitHub Release atomically (--verify-tag for Immutable Releases)
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_RELEASE_NAME: ${{ inputs.release_name }}
           VERSION: ${{ needs.gate.outputs.version }}
           UPSTREAM_VERSION: ${{ needs.gate.outputs.upstream_version }}
+          IS_PRERELEASE: ${{ needs.gate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          # Create as draft first so all assets are attached before publishing locks the release as immutable.
+          EXTRA_FLAGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
           gh release create "${VERSION}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
+            --verify-tag \
             --draft \
             --title "${INPUT_RELEASE_NAME} ${VERSION} (NLnet Labs Unbound ${UPSTREAM_VERSION})" \
-            --generate-notes
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"
           gh release upload "${VERSION}" dist/* --repo "${GITHUB_REPOSITORY}"
           gh release edit "${VERSION}" --repo "${GITHUB_REPOSITORY}" --draft=false
