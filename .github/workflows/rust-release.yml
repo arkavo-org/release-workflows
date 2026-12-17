@@ -548,6 +548,12 @@ jobs:
           INPUT_DARWIN_BINARIES_SPEC: ${{ inputs.darwin_binaries_spec }}
         run: |
           set -euo pipefail
+          # `xcode-27` is a GitHub-hosted label. A self-hosted runner given the same label must
+          # never build or check a release.
+          if [[ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]]; then
+            echo "ERROR: this job must run on a GitHub-hosted runner, not '${RUNNER_ENVIRONMENT:-unknown}'" >&2
+            exit 1
+          fi
           export DEVELOPER_DIR="/Applications/Xcode_${DARWIN_XCODE_VERSION}.app/Contents/Developer"
           test -d "${DEVELOPER_DIR}"
           XCODE_VERSION="$(xcodebuild -version)"
@@ -715,6 +721,12 @@ jobs:
           INPUT_DARWIN_BINARIES_SPEC: ${{ inputs.darwin_binaries_spec }}
         run: |
           set -euo pipefail
+          # `xcode-27` is a GitHub-hosted label. A self-hosted runner given the same label must
+          # never build or check a release.
+          if [[ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]]; then
+            echo "ERROR: this job must run on a GitHub-hosted runner, not '${RUNNER_ENVIRONMENT:-unknown}'" >&2
+            exit 1
+          fi
           export DEVELOPER_DIR="/Applications/Xcode_${DARWIN_XCODE_VERSION}.app/Contents/Developer"
           test -d "${DEVELOPER_DIR}"
           XCODE_VERSION="$(xcodebuild -version)"
