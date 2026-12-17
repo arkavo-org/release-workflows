@@ -13,8 +13,9 @@
 #   fails closed if a single byte differs. It records the hashes of what it rebuilt, and the
 #   bundle and signing jobs accept only files with those hashes and no others.
 # - Optional aarch64-apple-darwin build (input darwin_binaries_spec; empty builds nothing for
-#   macOS). It runs on a versioned GitHub macOS runner, not in a pinned container, with a pinned
-#   MACOSX_DEPLOYMENT_TARGET and Mach-O checks in place of the ELF ones. It has its own
+#   macOS). The binaries are for macOS 27 and later. It runs on a versioned GitHub macOS runner,
+#   not in a pinned container, with a pinned MACOSX_DEPLOYMENT_TARGET, one named Xcode, and
+#   Mach-O checks in place of the ELF ones. It has its own
 #   rebuild-verify job, enforced like the Linux one: the linker is told to leave out the debug
 #   map (-Wl,-S), without which LC_UUID depends on the checkout path.
 # - Binary-derived CycloneDX + SPDX SBOMs extracted from embedded cargo-auditable metadata.
@@ -67,10 +68,11 @@ env:
   CARGO_AUDITABLE_SHA256_ARM64: "3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5"
   CARGO_AUDITABLE_SHA256_DARWIN_ARM64: "1bbebe331e6e3f97e9dbfdf9394b2604c725b80aafa66c5c991b89478f92f3c7"
   DARWIN_TARGET: "aarch64-apple-darwin"
-  DARWIN_DEPLOYMENT_TARGET: "14.0"
+  # The oldest macOS the macOS binaries run on.
+  DARWIN_DEPLOYMENT_TARGET: "27.0"
   # The linker and SDK come from Xcode, and Mach-O records the SDK version. Both macOS jobs use
   # this one Xcode and stop if the runner image no longer has it.
-  DARWIN_XCODE_VERSION: "16.4"
+  DARWIN_XCODE_VERSION: "27.2"
   CARGO_AUDIT_VERSION: "v0.23.0"
   CARGO_AUDIT_SHA256_AMD64: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
   CARGO_DENY_VERSION: "0.22.3"
@@ -502,8 +504,9 @@ jobs:
     name: Build (aarch64-apple-darwin)
     needs: gate
     if: inputs.darwin_binaries_spec != ''
-    # A versioned label: `macos-latest` moves between macOS versions.
-    runs-on: macos-15
+    # GitHub's macOS 27 image, which has the macOS 27 SDK. A versioned label: `macos-latest`
+    # moves between macOS versions.
+    runs-on: xcode-27
     permissions:
       contents: read
     steps:
@@ -658,7 +661,7 @@ jobs:
     name: Independent Reproducibility Check (aarch64-apple-darwin)
     needs: [gate, build-darwin]
     if: inputs.darwin_binaries_spec != ''
-    runs-on: macos-15
+    runs-on: xcode-27
     permissions:
       contents: read
     # The hashes of what this job rebuilt itself; see rebuild-verify.
