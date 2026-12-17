@@ -10,7 +10,8 @@
 # - Native amd64/arm64 builds run inside digest-pinned rust:1.100.1-bookworm (glibc <= 2.36)
 #   with cargo-auditable, full path remapping, ZERO_AR_DATE=1, and SOURCE_DATE_EPOCH.
 # - Independent rebuild-verify job rebuilds BOTH arches from a distinct checkout path and
-#   fails closed if a single byte differs.
+#   fails closed if a single byte differs. It records the hashes of what it rebuilt, and the
+#   bundle and signing jobs accept only files with those hashes and no others.
 # - Optional aarch64-apple-darwin build (input darwin_binaries_spec; empty builds nothing for
 #   macOS). It runs on a versioned GitHub macOS runner, not in a pinned container, with a pinned
 #   MACOSX_DEPLOYMENT_TARGET and Mach-O checks in place of the ELF ones. It has its own
@@ -377,6 +378,11 @@ jobs:
     needs: [gate, build]
     permissions:
       contents: read
+    # The hashes of what this job rebuilt itself, one output for each matrix leg. The bundle and
+    # signing jobs accept only files with these hashes, whatever the artifact store holds by then.
+    outputs:
+      sums_x86_64: ${{ steps.rebuild.outputs.sums_x86_64 }}
+      sums_aarch64: ${{ steps.rebuild.outputs.sums_aarch64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -422,6 +428,7 @@ jobs:
           rm -rf /tmp/ca-unpack
 
       - name: Rebuild from alternate directory and diff SHA-256 bit-for-bit
+        id: rebuild
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.gate.outputs.version }}
@@ -489,6 +496,7 @@ jobs:
           cat /tmp/rebuild.sha256
           diff -u /tmp/orig.sha256 /tmp/rebuild.sha256
           echo "OK: bit-for-bit reproducibility verified for ${TARGET}"
+          echo "sums_${TARGET%%-*}=$(base64 < /tmp/rebuild.sha256 | tr -d '\n')" >> "${GITHUB_OUTPUT}"
 
   build-darwin:
     name: Build (aarch64-apple-darwin)
@@ -653,6 +661,9 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: read
+    # The hashes of what this job rebuilt itself; see rebuild-verify.
+    outputs:
+      sums: ${{ steps.rebuild.outputs.sums }}
     steps:
       # Deliberately checkout into an alternate path to verify path remapping actually works.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -685,6 +696,7 @@ jobs:
           echo "${RUNNER_TEMP}/relbin" >> "${GITHUB_PATH}"
 
       - name: Rebuild from alternate directory and diff SHA-256 bit-for-bit
+        id: rebuild
         env:
           VERSION: ${{ needs.gate.outputs.version }}
           SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
@@ -808,6 +820,7 @@ jobs:
           cat "${RUNNER_TEMP}/rebuild.sha256"
           diff -u "${RUNNER_TEMP}/orig.sha256" "${RUNNER_TEMP}/rebuild.sha256"
           echo "OK: bit-for-bit reproducibility verified for ${DARWIN_TARGET}"
+          echo "sums=$(base64 < "${RUNNER_TEMP}/rebuild.sha256" | tr -d '\n')" >> "${GITHUB_OUTPUT}"
 
   sbom:
     name: Generate binary-derived SBOMs
@@ -824,6 +837,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    # The hashes of the SBOMs as this job wrote them; see rebuild-verify.
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
       - name: Download x86_64 binaries for binary-derived SBOM extraction
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -912,6 +928,15 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Record the SBOM hashes
+        id: sums
+        working-directory: sbom-out
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum -- * > "${RUNNER_TEMP}/sbom.sha256"
+          cat "${RUNNER_TEMP}/sbom.sha256"
+          echo "sums=$(base64 < "${RUNNER_TEMP}/sbom.sha256" | tr -d '\n')" >> "${GITHUB_OUTPUT}"
+
       - name: Upload binary-derived SBOMs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -986,6 +1011,48 @@ jobs:
           done < <(LC_ALL=C find artifacts -mindepth 2 -maxdepth 2 -type f | LC_ALL=C sort)
           test -n "$(ls -A dist)"
           ls -la dist
+
+      - name: Accept only the files the checks recorded
+        env:
+          SUMS_X86_64: ${{ needs.rebuild-verify.outputs.sums_x86_64 }}
+          SUMS_AARCH64: ${{ needs.rebuild-verify.outputs.sums_aarch64 }}
+          SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
+          SUMS_SBOM: ${{ needs.sbom.outputs.sums }}
+          DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+        run: |
+          set -euo pipefail
+          # An artifact is found by its name, and a name can be given other content after the
+          # reproducibility check has read it. So every file must have a hash that a check
+          # computed from its own rebuild (or, for the SBOMs, that the job writing them recorded),
+          # and there must be no other file.
+          EXPECTED="${RUNNER_TEMP}/expected.sha256"
+          : > "${EXPECTED}"
+          REQUIRED=(SUMS_X86_64 SUMS_AARCH64 SUMS_SBOM)
+          if [[ "${DARWIN_RESULT}" == "success" ]]; then
+            REQUIRED+=(SUMS_DARWIN)
+          elif [[ -n "${SUMS_DARWIN}" ]]; then
+            echo "ERROR: hashes recorded for a macOS build that did not succeed" >&2
+            exit 1
+          fi
+          for name in "${REQUIRED[@]}"; do
+            if [[ -z "${!name}" ]]; then
+              echo "ERROR: no hashes were recorded for ${name}" >&2
+              exit 1
+            fi
+            base64 -d <<< "${!name}" >> "${EXPECTED}"
+          done
+          if grep -vqE '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "${EXPECTED}"; then
+            echo "ERROR: a recorded line is not a hash and a plain file name" >&2
+            exit 1
+          fi
+          cut -c67- "${EXPECTED}" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+          if [[ -n "$(uniq -d "${RUNNER_TEMP}/expected.names")" ]]; then
+            echo "ERROR: a file name was recorded twice" >&2
+            exit 1
+          fi
+          (cd dist && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
+          diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
+          (cd dist && LC_ALL=C sha256sum --check --strict "${EXPECTED}")
 
       - name: Compute SHA256SUMS (unsigned dry-run)
         working-directory: dist
@@ -1086,6 +1153,48 @@ jobs:
           done < <(LC_ALL=C find artifacts -mindepth 2 -maxdepth 2 -type f | LC_ALL=C sort)
           test -n "$(ls -A dist)"
           ls -la dist
+
+      - name: Accept only the files the checks recorded
+        env:
+          SUMS_X86_64: ${{ needs.rebuild-verify.outputs.sums_x86_64 }}
+          SUMS_AARCH64: ${{ needs.rebuild-verify.outputs.sums_aarch64 }}
+          SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
+          SUMS_SBOM: ${{ needs.sbom.outputs.sums }}
+          DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+        run: |
+          set -euo pipefail
+          # An artifact is found by its name, and a name can be given other content after the
+          # reproducibility check has read it. So every file must have a hash that a check
+          # computed from its own rebuild (or, for the SBOMs, that the job writing them recorded),
+          # and there must be no other file.
+          EXPECTED="${RUNNER_TEMP}/expected.sha256"
+          : > "${EXPECTED}"
+          REQUIRED=(SUMS_X86_64 SUMS_AARCH64 SUMS_SBOM)
+          if [[ "${DARWIN_RESULT}" == "success" ]]; then
+            REQUIRED+=(SUMS_DARWIN)
+          elif [[ -n "${SUMS_DARWIN}" ]]; then
+            echo "ERROR: hashes recorded for a macOS build that did not succeed" >&2
+            exit 1
+          fi
+          for name in "${REQUIRED[@]}"; do
+            if [[ -z "${!name}" ]]; then
+              echo "ERROR: no hashes were recorded for ${name}" >&2
+              exit 1
+            fi
+            base64 -d <<< "${!name}" >> "${EXPECTED}"
+          done
+          if grep -vqE '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "${EXPECTED}"; then
+            echo "ERROR: a recorded line is not a hash and a plain file name" >&2
+            exit 1
+          fi
+          cut -c67- "${EXPECTED}" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+          if [[ -n "$(uniq -d "${RUNNER_TEMP}/expected.names")" ]]; then
+            echo "ERROR: a file name was recorded twice" >&2
+            exit 1
+          fi
+          (cd dist && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
+          diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
+          (cd dist && LC_ALL=C sha256sum --check --strict "${EXPECTED}")
 
       - name: Compute deterministic SHA256SUMS
         working-directory: dist
