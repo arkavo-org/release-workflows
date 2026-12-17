@@ -10,7 +10,14 @@
 # - Native amd64/arm64 builds run inside digest-pinned rust:1.100.1-bookworm (glibc <= 2.36)
 #   with cargo-auditable, full path remapping, ZERO_AR_DATE=1, and SOURCE_DATE_EPOCH.
 # - Independent rebuild-verify job rebuilds BOTH arches from a distinct checkout path and
-#   fails closed if a single byte differs.
+#   fails closed if a single byte differs. It records the hashes of what it rebuilt, and the
+#   bundle and signing jobs accept only files with those hashes and no others.
+# - Optional aarch64-apple-darwin build (input darwin_binaries_spec; empty builds nothing for
+#   macOS). The binaries are for macOS 27 and later. It runs on a versioned GitHub macOS runner,
+#   not in a pinned container, with a pinned MACOSX_DEPLOYMENT_TARGET, one named Xcode, and
+#   Mach-O checks in place of the ELF ones. It has its own
+#   rebuild-verify job, enforced like the Linux one: the linker is told to leave out the debug
+#   map (-Wl,-S), without which LC_UUID depends on the checkout path.
 # - Binary-derived CycloneDX + SPDX SBOMs extracted from embedded cargo-auditable metadata.
 # - Sigstore Bundle v0.3 (cosign v3.1.6 with Rekor inclusion proof + RFC 3161 TSA) on EVERY
 #   shipped file, plus GitHub SLSA Build Provenance + SBOM attestations.
@@ -31,9 +38,14 @@ on:
         required: false
         default: "."
       binaries_spec:
-        description: "Comma-separated pkg:bin:features tuples (e.g. arkavo-ca:arkavo-ca:pkcs11,arkavo-mtc-ctl:arkavo-mtc-ctl:)"
+        description: "Comma-separated pkg:bin:feature tuples, one feature at most in each (e.g. arkavo-ca:arkavo-ca:pkcs11,arkavo-mtc-ctl:arkavo-mtc-ctl:)"
         type: string
         required: true
+      darwin_binaries_spec:
+        description: "Comma-separated pkg:bin:feature tuples built for aarch64-apple-darwin only (e.g. certark:certark:). Empty builds nothing for macOS."
+        type: string
+        required: false
+        default: ""
       test_profile:
         description: "Enumerated test profile (ca-pkcs11, ra-acme, activity-mtc)"
         type: string
@@ -54,6 +66,13 @@ env:
   CARGO_AUDITABLE_VERSION: "v0.7.8"
   CARGO_AUDITABLE_SHA256_AMD64: "6de0005fc0d414551da45d679bca258565d521ff8ee51c9da10ceed6b957a033"
   CARGO_AUDITABLE_SHA256_ARM64: "3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5"
+  CARGO_AUDITABLE_SHA256_DARWIN_ARM64: "1bbebe331e6e3f97e9dbfdf9394b2604c725b80aafa66c5c991b89478f92f3c7"
+  DARWIN_TARGET: "aarch64-apple-darwin"
+  # The oldest macOS the macOS binaries run on.
+  DARWIN_DEPLOYMENT_TARGET: "27.0"
+  # The linker and SDK come from Xcode, and Mach-O records the SDK version. Both macOS jobs use
+  # this one Xcode and stop if the runner image no longer has it.
+  DARWIN_XCODE_VERSION: "27.2"
   CARGO_AUDIT_VERSION: "v0.23.0"
   CARGO_AUDIT_SHA256_AMD64: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
   CARGO_DENY_VERSION: "0.22.3"
@@ -84,6 +103,7 @@ jobs:
           INPUT_RELEASE_NAME: ${{ inputs.release_name }}
           INPUT_WORKSPACE_DIR: ${{ inputs.workspace_dir }}
           INPUT_BINARIES_SPEC: ${{ inputs.binaries_spec }}
+          INPUT_DARWIN_BINARIES_SPEC: ${{ inputs.darwin_binaries_spec }}
           INPUT_TEST_PROFILE: ${{ inputs.test_profile }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -93,8 +113,22 @@ jobs:
             || { echo "ERROR: invalid release_name '${INPUT_RELEASE_NAME}'" >&2; exit 1; }
           [[ "${INPUT_WORKSPACE_DIR}" =~ ^(\.|[A-Za-z0-9_-]{1,64})$ ]] \
             || { echo "ERROR: invalid workspace_dir '${INPUT_WORKSPACE_DIR}'" >&2; exit 1; }
-          [[ "${INPUT_BINARIES_SPEC}" =~ ^[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_,+-]*(,[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_,+-]*)*$ ]] \
+          # A comma always separates two tuples, so the features field holds one feature at most.
+          SPEC_PATTERN='^[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_+-]*(,[A-Za-z0-9_-]+:[A-Za-z0-9_-]+:[A-Za-z0-9_+-]*)*$'
+          [[ "${INPUT_BINARIES_SPEC}" =~ ${SPEC_PATTERN} ]] \
             || { echo "ERROR: invalid binaries_spec '${INPUT_BINARIES_SPEC}'" >&2; exit 1; }
+          if [[ -n "${INPUT_DARWIN_BINARIES_SPEC}" ]]; then
+            [[ "${INPUT_DARWIN_BINARIES_SPEC}" =~ ${SPEC_PATTERN} ]] \
+              || { echo "ERROR: invalid darwin_binaries_spec '${INPUT_DARWIN_BINARIES_SPEC}'" >&2; exit 1; }
+          fi
+          # Two tuples with one binary name would write the same output files.
+          for spec in "${INPUT_BINARIES_SPEC}" "${INPUT_DARWIN_BINARIES_SPEC}"; do
+            REPEATED="$(tr ',' '\n' <<< "${spec}" | cut -d: -f2 | LC_ALL=C sort | uniq -d)"
+            if [[ -n "${REPEATED}" ]]; then
+              echo "ERROR: a binary is named more than once in '${spec}': ${REPEATED}" >&2
+              exit 1
+            fi
+          done
           case "${INPUT_TEST_PROFILE}" in
             ca-pkcs11|ra-acme|activity-mtc) ;;
             *) echo "ERROR: unknown test_profile '${INPUT_TEST_PROFILE}'" >&2; exit 1 ;;
@@ -354,6 +388,11 @@ jobs:
     needs: [gate, build]
     permissions:
       contents: read
+    # The hashes of what this job rebuilt itself, one output for each matrix leg. The bundle and
+    # signing jobs accept only files with these hashes, whatever the artifact store holds by then.
+    outputs:
+      sums_x86_64: ${{ steps.rebuild.outputs.sums_x86_64 }}
+      sums_aarch64: ${{ steps.rebuild.outputs.sums_aarch64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -399,6 +438,7 @@ jobs:
           rm -rf /tmp/ca-unpack
 
       - name: Rebuild from alternate directory and diff SHA-256 bit-for-bit
+        id: rebuild
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.gate.outputs.version }}
@@ -466,13 +506,367 @@ jobs:
           cat /tmp/rebuild.sha256
           diff -u /tmp/orig.sha256 /tmp/rebuild.sha256
           echo "OK: bit-for-bit reproducibility verified for ${TARGET}"
+          echo "sums_${TARGET%%-*}=$(base64 < /tmp/rebuild.sha256 | tr -d '\n')" >> "${GITHUB_OUTPUT}"
+
+  build-darwin:
+    name: Build (aarch64-apple-darwin)
+    needs: gate
+    if: inputs.darwin_binaries_spec != ''
+    # GitHub's macOS 27 image, which has the macOS 27 SDK. A versioned label: `macos-latest`
+    # moves between macOS versions.
+    runs-on: xcode-27
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --target "${DARWIN_TARGET}"
+
+      - name: Install SHA-256 verified cargo-auditable ${{ env.CARGO_AUDITABLE_VERSION }}
+        run: |
+          set -euo pipefail
+          UNPACK="${RUNNER_TEMP}/ca-unpack"
+          mkdir -p "${UNPACK}" "${RUNNER_TEMP}/relbin"
+          ARCHIVE="${UNPACK}/cargo-auditable.tar.xz"
+          curl -fsSL "https://github.com/rust-secure-code/cargo-auditable/releases/download/${CARGO_AUDITABLE_VERSION}/cargo-auditable-${DARWIN_TARGET}.tar.xz" \
+            -o "${ARCHIVE}"
+          echo "${CARGO_AUDITABLE_SHA256_DARWIN_ARM64}  ${ARCHIVE}" | shasum -a 256 -c -
+          tar -xJf "${ARCHIVE}" -C "${UNPACK}"
+          BIN="$(find "${UNPACK}" -type f -name cargo-auditable | sed -n '1p')"
+          install -m 0755 "${BIN}" "${RUNNER_TEMP}/relbin/cargo-auditable"
+          rm -rf "${UNPACK}"
+          echo "${RUNNER_TEMP}/relbin" >> "${GITHUB_PATH}"
+
+      - name: Build deterministic auditable release binaries (macOS >= ${{ env.DARWIN_DEPLOYMENT_TARGET }})
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
+          INPUT_WORKSPACE_DIR: ${{ inputs.workspace_dir }}
+          INPUT_DARWIN_BINARIES_SPEC: ${{ inputs.darwin_binaries_spec }}
+        run: |
+          set -euo pipefail
+          # `xcode-27` is a GitHub-hosted label. A self-hosted runner given the same label must
+          # never build or check a release.
+          if [[ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]]; then
+            echo "ERROR: this job must run on a GitHub-hosted runner, not '${RUNNER_ENVIRONMENT:-unknown}'" >&2
+            exit 1
+          fi
+          export DEVELOPER_DIR="/Applications/Xcode_${DARWIN_XCODE_VERSION}.app/Contents/Developer"
+          test -d "${DEVELOPER_DIR}"
+          XCODE_VERSION="$(xcodebuild -version)"
+          if [[ "${XCODE_VERSION%%$'\n'*}" != "Xcode ${DARWIN_XCODE_VERSION}" ]]; then
+            echo "ERROR: expected Xcode ${DARWIN_XCODE_VERSION}, found: ${XCODE_VERSION}" >&2
+            exit 1
+          fi
+          sw_vers
+          echo "${XCODE_VERSION}"
+          echo "SDK $(xcrun --sdk macosx --show-sdk-version)"
+          rustc +"${RUST_TOOLCHAIN}" --version
+
+          SRC_ROOT="${GITHUB_WORKSPACE}"
+          if [[ "${INPUT_WORKSPACE_DIR}" != "." ]]; then
+            WS_DIR="${SRC_ROOT}/${INPUT_WORKSPACE_DIR}"
+          else
+            WS_DIR="${SRC_ROOT}"
+          fi
+
+          CARGO_HOME_EFF="${CARGO_HOME:-${HOME}/.cargo}"
+          RUSTUP_HOME_EFF="${RUSTUP_HOME:-${HOME}/.rustup}"
+          export ZERO_AR_DATE=1
+          export SOURCE_DATE_EPOCH
+          export MACOSX_DEPLOYMENT_TARGET="${DARWIN_DEPLOYMENT_TARGET}"
+          # -Wl,-S: the linker leaves out the debug map. With it, LC_UUID is computed over
+          # object file paths and differs between two checkouts of the same commit.
+          export RUSTFLAGS="--remap-path-prefix=${SRC_ROOT}=/src --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup -C symbol-mangling-version=v0 -C link-arg=-Wl,-S"
+          export CFLAGS="-ffile-prefix-map=${SRC_ROOT}=/src -ffile-prefix-map=${CARGO_HOME_EFF}=/cargo"
+          export CXXFLAGS="${CFLAGS}"
+
+          OUT_DIR="${SRC_ROOT}/release-dist"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+          # The runner's bash is 3.2 and its tar is bsdtar: no mapfile, no GNU tar options.
+          STAMP="$(TZ=UTC date -r "${SOURCE_DATE_EPOCH}" +%Y%m%d%H%M.%S)"
+
+          IFS=',' read -r -a SPECS <<< "${INPUT_DARWIN_BINARIES_SPEC}"
+          for spec in "${SPECS[@]}"; do
+            IFS=':' read -r pkg bin features <<< "${spec}"
+            echo "==> Building pkg=${pkg} bin=${bin} features=${features:-<default>} target=${DARWIN_TARGET}"
+            BUILD_CMD=(cargo +"${RUST_TOOLCHAIN}" auditable build --release --locked --target "${DARWIN_TARGET}" -p "${pkg}" --bin "${bin}")
+            if [[ -n "${features}" ]]; then
+              BUILD_CMD+=(--features "${features}")
+            fi
+            (cd "${WS_DIR}" && "${BUILD_CMD[@]}")
+
+            BIN_PATH="${WS_DIR}/target/${DARWIN_TARGET}/release/${bin}"
+            test -f "${BIN_PATH}"
+
+            # Mach-O checks, in place of the ELF ones of the Linux build.
+            ARCHS="$(lipo -archs "${BIN_PATH}")"
+            if [[ "${ARCHS}" != "arm64" ]]; then
+              echo "ERROR: ${bin} is not a thin arm64 binary: ${ARCHS}" >&2
+              exit 1
+            fi
+            # Read once into a variable: under pipefail a reader that stops early (grep -q, awk
+            # exit) would fail the pipe with SIGPIPE.
+            LOAD_COMMANDS="$(otool -l "${BIN_PATH}")"
+            MINOS="$(awk '$1 == "cmd" { build = ($2 == "LC_BUILD_VERSION") } build && $1 == "minos" { print $2; exit }' <<< "${LOAD_COMMANDS}")"
+            if [[ "${MINOS}" != "${DARWIN_DEPLOYMENT_TARGET}" ]]; then
+              echo "ERROR: ${bin} has minimum macOS '${MINOS}', expected ${DARWIN_DEPLOYMENT_TARGET}" >&2
+              exit 1
+            fi
+            LINKED="$(otool -L "${BIN_PATH}")"
+            LIBS="$(awk 'NR > 1 { print $1 }' <<< "${LINKED}")"
+            if [[ -z "${LIBS}" ]]; then
+              echo "ERROR: could not read the libraries ${bin} links against" >&2
+              exit 1
+            fi
+            BAD_LIBS="$(awk '$0 !~ /^(\/usr\/lib\/|\/System\/Library\/Frameworks\/)/' <<< "${LIBS}")"
+            if [[ -n "${BAD_LIBS}" ]]; then
+              echo "ERROR: ${bin} links against libraries outside the system: ${BAD_LIBS}" >&2
+              exit 1
+            fi
+            # Enforce embedded cargo-auditable dependency section (.dep-v0).
+            if ! grep -q 'sectname \.dep-v0' <<< "${LOAD_COMMANDS}"; then
+              echo "ERROR: ${bin} missing embedded .dep-v0 cargo-auditable section" >&2
+              exit 1
+            fi
+            # arm64 macOS runs nothing unsigned; the linker's ad-hoc signature must be intact.
+            codesign --verify "${BIN_PATH}"
+
+            cp "${BIN_PATH}" "${OUT_DIR}/${bin}-${DARWIN_TARGET}"
+            chmod 0755 "${OUT_DIR}/${bin}-${DARWIN_TARGET}"
+
+            STAGE="${RUNNER_TEMP}/stage-${bin}"
+            rm -rf "${STAGE}"
+            mkdir -p "${STAGE}"
+            cp "${BIN_PATH}" "${STAGE}/${bin}"
+            chmod 0755 "${STAGE}/${bin}"
+            # The members in one fixed order, each with the commit's time.
+            MEMBERS=("./${bin}")
+            for doc in LICENSE NOTICE; do
+              if [[ -f "${SRC_ROOT}/${doc}" ]]; then
+                cp "${SRC_ROOT}/${doc}" "${STAGE}/${doc}"
+                chmod 0644 "${STAGE}/${doc}"
+                MEMBERS+=("./${doc}")
+              fi
+            done
+            for member in "${MEMBERS[@]}"; do
+              TZ=UTC touch -t "${STAMP}" "${STAGE}/${member}"
+            done
+            tar --format ustar --uid 0 --gid 0 --uname '' --gname '' \
+              -cf - -C "${STAGE}" "${MEMBERS[@]}" \
+              | gzip -n -9 > "${OUT_DIR}/${bin}-${VERSION}-${DARWIN_TARGET}.tar.gz"
+            rm -rf "${STAGE}"
+          done
+
+          (cd "${OUT_DIR}" && LC_ALL=C shasum -a 256 -- *)
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: release-dist/*
+          if-no-files-found: error
+
+  rebuild-verify-darwin:
+    name: Independent Reproducibility Check (aarch64-apple-darwin)
+    needs: [gate, build-darwin]
+    if: inputs.darwin_binaries_spec != ''
+    runs-on: xcode-27
+    permissions:
+      contents: read
+    # The hashes of what this job rebuilt itself; see rebuild-verify.
+    outputs:
+      sums: ${{ steps.rebuild.outputs.sums }}
+    steps:
+      # Deliberately checkout into an alternate path to verify path remapping actually works.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rebuild-alt-src
+          persist-credentials: false
+
+      - name: Download original build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: orig-dist
+
+      - name: Install pinned Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --target "${DARWIN_TARGET}"
+
+      - name: Install SHA-256 verified cargo-auditable ${{ env.CARGO_AUDITABLE_VERSION }}
+        run: |
+          set -euo pipefail
+          UNPACK="${RUNNER_TEMP}/ca-unpack"
+          mkdir -p "${UNPACK}" "${RUNNER_TEMP}/relbin"
+          ARCHIVE="${UNPACK}/cargo-auditable.tar.xz"
+          curl -fsSL "https://github.com/rust-secure-code/cargo-auditable/releases/download/${CARGO_AUDITABLE_VERSION}/cargo-auditable-${DARWIN_TARGET}.tar.xz" \
+            -o "${ARCHIVE}"
+          echo "${CARGO_AUDITABLE_SHA256_DARWIN_ARM64}  ${ARCHIVE}" | shasum -a 256 -c -
+          tar -xJf "${ARCHIVE}" -C "${UNPACK}"
+          BIN="$(find "${UNPACK}" -type f -name cargo-auditable | sed -n '1p')"
+          install -m 0755 "${BIN}" "${RUNNER_TEMP}/relbin/cargo-auditable"
+          rm -rf "${UNPACK}"
+          echo "${RUNNER_TEMP}/relbin" >> "${GITHUB_PATH}"
+
+      - name: Rebuild from alternate directory and diff SHA-256 bit-for-bit
+        id: rebuild
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.gate.outputs.source_date_epoch }}
+          INPUT_WORKSPACE_DIR: ${{ inputs.workspace_dir }}
+          INPUT_DARWIN_BINARIES_SPEC: ${{ inputs.darwin_binaries_spec }}
+        run: |
+          set -euo pipefail
+          # `xcode-27` is a GitHub-hosted label. A self-hosted runner given the same label must
+          # never build or check a release.
+          if [[ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]]; then
+            echo "ERROR: this job must run on a GitHub-hosted runner, not '${RUNNER_ENVIRONMENT:-unknown}'" >&2
+            exit 1
+          fi
+          export DEVELOPER_DIR="/Applications/Xcode_${DARWIN_XCODE_VERSION}.app/Contents/Developer"
+          test -d "${DEVELOPER_DIR}"
+          XCODE_VERSION="$(xcodebuild -version)"
+          if [[ "${XCODE_VERSION%%$'\n'*}" != "Xcode ${DARWIN_XCODE_VERSION}" ]]; then
+            echo "ERROR: expected Xcode ${DARWIN_XCODE_VERSION}, found: ${XCODE_VERSION}" >&2
+            exit 1
+          fi
+          sw_vers
+          echo "${XCODE_VERSION}"
+          echo "SDK $(xcrun --sdk macosx --show-sdk-version)"
+          rustc +"${RUST_TOOLCHAIN}" --version
+
+          SRC_ROOT="${GITHUB_WORKSPACE}/rebuild-alt-src"
+          if [[ "${INPUT_WORKSPACE_DIR}" != "." ]]; then
+            WS_DIR="${SRC_ROOT}/${INPUT_WORKSPACE_DIR}"
+          else
+            WS_DIR="${SRC_ROOT}"
+          fi
+
+          CARGO_HOME_EFF="${CARGO_HOME:-${HOME}/.cargo}"
+          RUSTUP_HOME_EFF="${RUSTUP_HOME:-${HOME}/.rustup}"
+          export ZERO_AR_DATE=1
+          export SOURCE_DATE_EPOCH
+          export MACOSX_DEPLOYMENT_TARGET="${DARWIN_DEPLOYMENT_TARGET}"
+          # -Wl,-S: the linker leaves out the debug map. With it, LC_UUID is computed over
+          # object file paths and differs between two checkouts of the same commit.
+          export RUSTFLAGS="--remap-path-prefix=${SRC_ROOT}=/src --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup -C symbol-mangling-version=v0 -C link-arg=-Wl,-S"
+          export CFLAGS="-ffile-prefix-map=${SRC_ROOT}=/src -ffile-prefix-map=${CARGO_HOME_EFF}=/cargo"
+          export CXXFLAGS="${CFLAGS}"
+
+          OUT_DIR="${GITHUB_WORKSPACE}/rebuild-dist"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+          # The runner's bash is 3.2 and its tar is bsdtar: no mapfile, no GNU tar options.
+          STAMP="$(TZ=UTC date -r "${SOURCE_DATE_EPOCH}" +%Y%m%d%H%M.%S)"
+
+          IFS=',' read -r -a SPECS <<< "${INPUT_DARWIN_BINARIES_SPEC}"
+          for spec in "${SPECS[@]}"; do
+            IFS=':' read -r pkg bin features <<< "${spec}"
+            echo "==> Building pkg=${pkg} bin=${bin} features=${features:-<default>} target=${DARWIN_TARGET}"
+            BUILD_CMD=(cargo +"${RUST_TOOLCHAIN}" auditable build --release --locked --target "${DARWIN_TARGET}" -p "${pkg}" --bin "${bin}")
+            if [[ -n "${features}" ]]; then
+              BUILD_CMD+=(--features "${features}")
+            fi
+            (cd "${WS_DIR}" && "${BUILD_CMD[@]}")
+
+            BIN_PATH="${WS_DIR}/target/${DARWIN_TARGET}/release/${bin}"
+            test -f "${BIN_PATH}"
+
+            # Mach-O checks, in place of the ELF ones of the Linux build.
+            ARCHS="$(lipo -archs "${BIN_PATH}")"
+            if [[ "${ARCHS}" != "arm64" ]]; then
+              echo "ERROR: ${bin} is not a thin arm64 binary: ${ARCHS}" >&2
+              exit 1
+            fi
+            # Read once into a variable: under pipefail a reader that stops early (grep -q, awk
+            # exit) would fail the pipe with SIGPIPE.
+            LOAD_COMMANDS="$(otool -l "${BIN_PATH}")"
+            MINOS="$(awk '$1 == "cmd" { build = ($2 == "LC_BUILD_VERSION") } build && $1 == "minos" { print $2; exit }' <<< "${LOAD_COMMANDS}")"
+            if [[ "${MINOS}" != "${DARWIN_DEPLOYMENT_TARGET}" ]]; then
+              echo "ERROR: ${bin} has minimum macOS '${MINOS}', expected ${DARWIN_DEPLOYMENT_TARGET}" >&2
+              exit 1
+            fi
+            LINKED="$(otool -L "${BIN_PATH}")"
+            LIBS="$(awk 'NR > 1 { print $1 }' <<< "${LINKED}")"
+            if [[ -z "${LIBS}" ]]; then
+              echo "ERROR: could not read the libraries ${bin} links against" >&2
+              exit 1
+            fi
+            BAD_LIBS="$(awk '$0 !~ /^(\/usr\/lib\/|\/System\/Library\/Frameworks\/)/' <<< "${LIBS}")"
+            if [[ -n "${BAD_LIBS}" ]]; then
+              echo "ERROR: ${bin} links against libraries outside the system: ${BAD_LIBS}" >&2
+              exit 1
+            fi
+            # Enforce embedded cargo-auditable dependency section (.dep-v0).
+            if ! grep -q 'sectname \.dep-v0' <<< "${LOAD_COMMANDS}"; then
+              echo "ERROR: ${bin} missing embedded .dep-v0 cargo-auditable section" >&2
+              exit 1
+            fi
+            # arm64 macOS runs nothing unsigned; the linker's ad-hoc signature must be intact.
+            codesign --verify "${BIN_PATH}"
+
+            cp "${BIN_PATH}" "${OUT_DIR}/${bin}-${DARWIN_TARGET}"
+            chmod 0755 "${OUT_DIR}/${bin}-${DARWIN_TARGET}"
+
+            STAGE="${RUNNER_TEMP}/stage-${bin}"
+            rm -rf "${STAGE}"
+            mkdir -p "${STAGE}"
+            cp "${BIN_PATH}" "${STAGE}/${bin}"
+            chmod 0755 "${STAGE}/${bin}"
+            # The members in one fixed order, each with the commit's time.
+            MEMBERS=("./${bin}")
+            for doc in LICENSE NOTICE; do
+              if [[ -f "${SRC_ROOT}/${doc}" ]]; then
+                cp "${SRC_ROOT}/${doc}" "${STAGE}/${doc}"
+                chmod 0644 "${STAGE}/${doc}"
+                MEMBERS+=("./${doc}")
+              fi
+            done
+            for member in "${MEMBERS[@]}"; do
+              TZ=UTC touch -t "${STAMP}" "${STAGE}/${member}"
+            done
+            tar --format ustar --uid 0 --gid 0 --uname '' --gname '' \
+              -cf - -C "${STAGE}" "${MEMBERS[@]}" \
+              | gzip -n -9 > "${OUT_DIR}/${bin}-${VERSION}-${DARWIN_TARGET}.tar.gz"
+            rm -rf "${STAGE}"
+          done
+
+          (cd "${GITHUB_WORKSPACE}/orig-dist" && LC_ALL=C shasum -a 256 -- *) > "${RUNNER_TEMP}/orig.sha256"
+          (cd "${OUT_DIR}" && LC_ALL=C shasum -a 256 -- *) > "${RUNNER_TEMP}/rebuild.sha256"
+          echo "=== Original build ==="
+          cat "${RUNNER_TEMP}/orig.sha256"
+          echo "=== Independent rebuild ==="
+          cat "${RUNNER_TEMP}/rebuild.sha256"
+          diff -u "${RUNNER_TEMP}/orig.sha256" "${RUNNER_TEMP}/rebuild.sha256"
+          echo "OK: bit-for-bit reproducibility verified for ${DARWIN_TARGET}"
+          echo "sums=$(base64 < "${RUNNER_TEMP}/rebuild.sha256" | tr -d '\n')" >> "${GITHUB_OUTPUT}"
 
   sbom:
     name: Generate binary-derived SBOMs
-    needs: [gate, build]
+    needs: [gate, build, rebuild-verify, build-darwin, rebuild-verify-darwin]
+    # The SBOMs are read from the binaries the reproducibility checks accepted, so this job waits
+    # for them. The darwin jobs are skipped when darwin_binaries_spec is empty. A skipped need
+    # would skip this job too, so every need is named: the Linux jobs must have succeeded, and a
+    # darwin job must have succeeded or have been left out on purpose.
+    if: >-
+      ${{ !cancelled()
+          && needs.gate.result == 'success'
+          && needs.build.result == 'success'
+          && needs.rebuild-verify.result == 'success'
+          && (needs.build-darwin.result == 'success'
+              || (needs.build-darwin.result == 'skipped' && inputs.darwin_binaries_spec == ''))
+          && (needs.rebuild-verify-darwin.result == 'success'
+              || (needs.rebuild-verify-darwin.result == 'skipped' && inputs.darwin_binaries_spec == '')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    # The hashes of the SBOMs as this job wrote them; see rebuild-verify.
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
     steps:
       - name: Download x86_64 binaries for binary-derived SBOM extraction
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -480,11 +874,70 @@ jobs:
           name: release-x86_64-unknown-linux-gnu
           path: sbom-raw
 
+      - name: Download aarch64 binaries for binary-derived SBOM extraction
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: sbom-raw-aarch64
+
+      - name: Download aarch64-apple-darwin binaries for binary-derived SBOM extraction
+        if: needs.rebuild-verify-darwin.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: sbom-raw-darwin
+
+      - name: Accept only the files the reproducibility checks recorded
+        env:
+          SUMS_X86_64: ${{ needs.rebuild-verify.outputs.sums_x86_64 }}
+          SUMS_AARCH64: ${{ needs.rebuild-verify.outputs.sums_aarch64 }}
+          SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
+          DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+        run: |
+          set -euo pipefail
+          # The same rule as in the bundle and signing jobs: each downloaded file must have a
+          # hash that a reproducibility check computed from its own rebuild, with no other file.
+          accept() {
+            local dir="$1" sums="$2" target="$3"
+            if [[ -z "${sums}" ]]; then
+              echo "ERROR: no hashes were recorded for ${target}" >&2
+              exit 1
+            fi
+            base64 -d <<< "${sums}" > "${RUNNER_TEMP}/expected.sha256"
+            # A check may only speak for files of its own target.
+            if grep -vqE "^[0-9a-f]{64}  [A-Za-z0-9._-]+-${target}(\.tar\.gz)?$" "${RUNNER_TEMP}/expected.sha256"; then
+              echo "ERROR: a line recorded for ${target} is not a hash and a file name of that target" >&2
+              exit 1
+            fi
+            cut -c67- "${RUNNER_TEMP}/expected.sha256" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+            if [[ -n "$(uniq -d "${RUNNER_TEMP}/expected.names")" ]]; then
+              echo "ERROR: a file name was recorded twice for ${target}" >&2
+              exit 1
+            fi
+            (cd "${dir}" && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
+            diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
+            (cd "${dir}" && LC_ALL=C sha256sum --check --strict "${RUNNER_TEMP}/expected.sha256")
+          }
+          accept sbom-raw "${SUMS_X86_64}" x86_64-unknown-linux-gnu
+          accept sbom-raw-aarch64 "${SUMS_AARCH64}" aarch64-unknown-linux-gnu
+          if [[ "${DARWIN_RESULT}" == "success" ]]; then
+            accept sbom-raw-darwin "${SUMS_DARWIN}" aarch64-apple-darwin
+          elif [[ -e sbom-raw-darwin || -n "${SUMS_DARWIN}" ]]; then
+            echo "ERROR: macOS files without a successful macOS reproducibility check" >&2
+            exit 1
+          fi
+
       - name: Stage raw auditable binaries only (exclude archives and dev/test crates)
         run: |
           set -euo pipefail
           mkdir -p sbom-input sbom-out
+          # Every shipped binary is scanned: the SBOM is attested against each of them, and each
+          # target pulls in crates the others do not.
           cp sbom-raw/*-x86_64-unknown-linux-gnu sbom-input/
+          cp sbom-raw-aarch64/*-aarch64-unknown-linux-gnu sbom-input/
+          if [[ -d sbom-raw-darwin ]]; then
+            cp sbom-raw-darwin/*-apple-darwin sbom-input/
+          fi
           ls -la sbom-input
 
       - name: Generate binary-derived CycloneDX JSON SBOM
@@ -512,16 +965,56 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, sys
+          import json, os, re, sys
           cdx_path = f"sbom-out/{os.environ['INPUT_RELEASE_NAME']}-{os.environ['VERSION']}.cdx.json"
           data = json.load(open(cdx_path, encoding="utf-8"))
           comps = data.get("components", [])
           cargo_comps = [c for c in comps if "pkg:cargo/" in (c.get("purl") or "")]
           print(f"SBOM {cdx_path}: total_components={len(comps)}, cargo_crates={len(cargo_comps)}")
-          if len(cargo_comps) < 10:
-              print("ERROR: binary-derived SBOM extracted too few cargo crates from .dep-v0", file=sys.stderr)
+          # The crate graph must have been read out of every binary that was scanned, so that
+          # one binary's crates cannot stand in for another's.
+          binaries = sorted(os.listdir("sbom-input"))
+          if not binaries:
+              print("ERROR: no binaries were staged for the SBOM", file=sys.stderr)
+              sys.exit(1)
+          failed = False
+          for binary in binaries:
+              found = 0
+              for comp in cargo_comps:
+                  if any(
+                      re.fullmatch(r"syft:location:\d+:path", prop.get("name", ""))
+                      and prop.get("value", "") == f"/{binary}"
+                      for prop in comp.get("properties", [])
+                  ):
+                      found += 1
+              print(f"SBOM {cdx_path}: cargo_crates_from {binary}={found}")
+              if found < 10:
+                  print(f"ERROR: binary-derived SBOM extracted too few cargo crates from .dep-v0 of {binary}", file=sys.stderr)
+                  failed = True
+          if failed:
               sys.exit(1)
           PY
+
+      - name: Record the SBOM hashes
+        id: sums
+        working-directory: sbom-out
+        env:
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The two SBOMs by name, and nothing else: whatever is recorded here is signed.
+          CDX="${INPUT_RELEASE_NAME}-${VERSION}.cdx.json"
+          SPDX="${INPUT_RELEASE_NAME}-${VERSION}.spdx.json"
+          ACTUAL="$(LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          if [[ "${ACTUAL}" != "${CDX}"$'\n'"${SPDX}" ]]; then
+            echo "ERROR: sbom-out does not hold exactly ${CDX} and ${SPDX}: ${ACTUAL}" >&2
+            exit 1
+          fi
+          test -f "${CDX}" -a ! -L "${CDX}" -a -f "${SPDX}" -a ! -L "${SPDX}"
+          LC_ALL=C sha256sum -- "${CDX}" "${SPDX}" > "${RUNNER_TEMP}/sbom.sha256"
+          cat "${RUNNER_TEMP}/sbom.sha256"
+          echo "sums=$(base64 < "${RUNNER_TEMP}/sbom.sha256" | tr -d '\n')" >> "${GITHUB_OUTPUT}"
 
       - name: Upload binary-derived SBOMs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -532,17 +1025,125 @@ jobs:
 
   dry-run-bundle:
     name: Unsigned dry-run bundle (branch only)
-    needs: [gate, build, rebuild-verify, sbom]
-    if: needs.gate.outputs.is_tag_release != 'true'
+    needs: [gate, build, rebuild-verify, build-darwin, rebuild-verify-darwin, sbom]
+    # Every need is named, because the darwin jobs are skipped when darwin_binaries_spec is empty
+    # and a skipped need would otherwise skip this job.
+    if: >-
+      ${{ !cancelled()
+          && needs.gate.result == 'success'
+          && needs.build.result == 'success'
+          && needs.rebuild-verify.result == 'success'
+          && needs.sbom.result == 'success'
+          && (needs.build-darwin.result == 'success'
+              || (needs.build-darwin.result == 'skipped' && inputs.darwin_binaries_spec == ''))
+          && (needs.rebuild-verify-darwin.result == 'success'
+              || (needs.rebuild-verify-darwin.result == 'skipped' && inputs.darwin_binaries_spec == ''))
+          && needs.gate.outputs.is_tag_release != 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
-      - name: Download release and SBOM artifacts
+      # Only the artifacts this workflow built and checked are taken, each by name. Without a name
+      # the action takes every artifact of the run, including any that a caller's other jobs made.
+      - name: Download x86_64-unknown-linux-gnu release artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist
-          merge-multiple: true
+          name: release-x86_64-unknown-linux-gnu
+          path: artifacts/release-x86_64-unknown-linux-gnu
+
+      - name: Download aarch64-unknown-linux-gnu release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: artifacts/release-aarch64-unknown-linux-gnu
+
+      - name: Download aarch64-apple-darwin release artifact
+        if: needs.rebuild-verify-darwin.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: artifacts/release-aarch64-apple-darwin
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sbom
+          path: artifacts/release-sbom
+
+      - name: Collect the artifacts, refusing anything unexpected
+        run: |
+          set -euo pipefail
+          # Each artifact holds plain files and nothing else.
+          UNEXPECTED="$(find artifacts -mindepth 2 ! -type f)"
+          if [[ -n "${UNEXPECTED}" ]]; then
+            echo "ERROR: an artifact holds something that is not a plain file: ${UNEXPECTED}" >&2
+            exit 1
+          fi
+          mkdir dist
+          while IFS= read -r file; do
+            name="${file##*/}"
+            if [[ -e "dist/${name}" ]]; then
+              echo "ERROR: two artifacts hold a file named ${name}" >&2
+              exit 1
+            fi
+            mv "${file}" "dist/${name}"
+          done < <(LC_ALL=C find artifacts -mindepth 2 -maxdepth 2 -type f | LC_ALL=C sort)
+          test -n "$(ls -A dist)"
+          ls -la dist
+
+      - name: Accept only the files the checks recorded
+        env:
+          SUMS_X86_64: ${{ needs.rebuild-verify.outputs.sums_x86_64 }}
+          SUMS_AARCH64: ${{ needs.rebuild-verify.outputs.sums_aarch64 }}
+          SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
+          SUMS_SBOM: ${{ needs.sbom.outputs.sums }}
+          DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # An artifact is found by its name, and a name can be given other content after the
+          # reproducibility check has read it. So every file must have a hash that a check
+          # computed from its own rebuild (or, for the two SBOMs, that the job writing them
+          # recorded), and there must be no other file. Each record may only name files of its
+          # own kind: a target's binaries and archives, or the two SBOMs.
+          EXPECTED="${RUNNER_TEMP}/expected.sha256"
+          : > "${EXPECTED}"
+          record() {
+            local sums="$1" names="$2" what="$3" lines
+            if [[ -z "${sums}" ]]; then
+              echo "ERROR: no hashes were recorded for ${what}" >&2
+              exit 1
+            fi
+            lines="$(base64 -d <<< "${sums}")"
+            if grep -vqE "^[0-9a-f]{64}  ${names}$" <<< "${lines}"; then
+              echo "ERROR: a line recorded for ${what} is not a hash and a file name of that kind" >&2
+              exit 1
+            fi
+            printf '%s\n' "${lines}" >> "${EXPECTED}"
+          }
+          record "${SUMS_X86_64}" '[A-Za-z0-9._-]+-x86_64-unknown-linux-gnu(\.tar\.gz)?' x86_64-unknown-linux-gnu
+          record "${SUMS_AARCH64}" '[A-Za-z0-9._-]+-aarch64-unknown-linux-gnu(\.tar\.gz)?' aarch64-unknown-linux-gnu
+          if [[ "${DARWIN_RESULT}" == "success" ]]; then
+            record "${SUMS_DARWIN}" '[A-Za-z0-9._-]+-aarch64-apple-darwin(\.tar\.gz)?' aarch64-apple-darwin
+          elif [[ -n "${SUMS_DARWIN}" ]]; then
+            echo "ERROR: hashes recorded for a macOS build that did not succeed" >&2
+            exit 1
+          fi
+          SBOM_BASE="${INPUT_RELEASE_NAME}-${VERSION}"
+          record "${SUMS_SBOM}" "${SBOM_BASE//./\\.}\\.(cdx|spdx)\\.json" "the SBOMs"
+          if [[ "$(base64 -d <<< "${SUMS_SBOM}" | grep -c .)" -ne 2 ]]; then
+            echo "ERROR: the SBOM job did not record exactly two files" >&2
+            exit 1
+          fi
+          cut -c67- "${EXPECTED}" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+          if [[ -n "$(uniq -d "${RUNNER_TEMP}/expected.names")" ]]; then
+            echo "ERROR: a file name was recorded twice" >&2
+            exit 1
+          fi
+          (cd dist && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
+          diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
+          (cd dist && LC_ALL=C sha256sum --check --strict "${EXPECTED}")
 
       - name: Compute SHA256SUMS (unsigned dry-run)
         working-directory: dist
@@ -560,8 +1161,23 @@ jobs:
 
   sign-and-publish:
     name: Sign (Cosign v0.3 + SLSA L3 + SBOM Attest) & Publish Immutable Release
-    needs: [gate, build, rebuild-verify, sbom]
-    if: needs.gate.outputs.is_tag_release == 'true' && github.ref_type == 'tag' && github.event_name == 'push'
+    needs: [gate, build, rebuild-verify, build-darwin, rebuild-verify-darwin, sbom]
+    # Every need is named, because the darwin jobs are skipped when darwin_binaries_spec is empty
+    # and a skipped need would otherwise skip this job. Nothing is signed unless every build and
+    # every reproducibility check that was asked for has succeeded.
+    if: >-
+      ${{ !cancelled()
+          && needs.gate.result == 'success'
+          && needs.build.result == 'success'
+          && needs.rebuild-verify.result == 'success'
+          && needs.sbom.result == 'success'
+          && (needs.build-darwin.result == 'success'
+              || (needs.build-darwin.result == 'skipped' && inputs.darwin_binaries_spec == ''))
+          && (needs.rebuild-verify-darwin.result == 'success'
+              || (needs.rebuild-verify-darwin.result == 'skipped' && inputs.darwin_binaries_spec == ''))
+          && needs.gate.outputs.is_tag_release == 'true'
+          && github.ref_type == 'tag'
+          && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -581,11 +1197,107 @@ jobs:
             exit 1
           fi
 
-      - name: Download verified release and SBOM artifacts
+      # Only the artifacts this workflow built and checked are taken, each by name. Without a name
+      # the action takes every artifact of the run, including any that a caller's other jobs made.
+      - name: Download x86_64-unknown-linux-gnu release artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist
-          merge-multiple: true
+          name: release-x86_64-unknown-linux-gnu
+          path: artifacts/release-x86_64-unknown-linux-gnu
+
+      - name: Download aarch64-unknown-linux-gnu release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: artifacts/release-aarch64-unknown-linux-gnu
+
+      - name: Download aarch64-apple-darwin release artifact
+        if: needs.rebuild-verify-darwin.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: artifacts/release-aarch64-apple-darwin
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sbom
+          path: artifacts/release-sbom
+
+      - name: Collect the artifacts, refusing anything unexpected
+        run: |
+          set -euo pipefail
+          # Each artifact holds plain files and nothing else.
+          UNEXPECTED="$(find artifacts -mindepth 2 ! -type f)"
+          if [[ -n "${UNEXPECTED}" ]]; then
+            echo "ERROR: an artifact holds something that is not a plain file: ${UNEXPECTED}" >&2
+            exit 1
+          fi
+          mkdir dist
+          while IFS= read -r file; do
+            name="${file##*/}"
+            if [[ -e "dist/${name}" ]]; then
+              echo "ERROR: two artifacts hold a file named ${name}" >&2
+              exit 1
+            fi
+            mv "${file}" "dist/${name}"
+          done < <(LC_ALL=C find artifacts -mindepth 2 -maxdepth 2 -type f | LC_ALL=C sort)
+          test -n "$(ls -A dist)"
+          ls -la dist
+
+      - name: Accept only the files the checks recorded
+        env:
+          SUMS_X86_64: ${{ needs.rebuild-verify.outputs.sums_x86_64 }}
+          SUMS_AARCH64: ${{ needs.rebuild-verify.outputs.sums_aarch64 }}
+          SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
+          SUMS_SBOM: ${{ needs.sbom.outputs.sums }}
+          DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # An artifact is found by its name, and a name can be given other content after the
+          # reproducibility check has read it. So every file must have a hash that a check
+          # computed from its own rebuild (or, for the two SBOMs, that the job writing them
+          # recorded), and there must be no other file. Each record may only name files of its
+          # own kind: a target's binaries and archives, or the two SBOMs.
+          EXPECTED="${RUNNER_TEMP}/expected.sha256"
+          : > "${EXPECTED}"
+          record() {
+            local sums="$1" names="$2" what="$3" lines
+            if [[ -z "${sums}" ]]; then
+              echo "ERROR: no hashes were recorded for ${what}" >&2
+              exit 1
+            fi
+            lines="$(base64 -d <<< "${sums}")"
+            if grep -vqE "^[0-9a-f]{64}  ${names}$" <<< "${lines}"; then
+              echo "ERROR: a line recorded for ${what} is not a hash and a file name of that kind" >&2
+              exit 1
+            fi
+            printf '%s\n' "${lines}" >> "${EXPECTED}"
+          }
+          record "${SUMS_X86_64}" '[A-Za-z0-9._-]+-x86_64-unknown-linux-gnu(\.tar\.gz)?' x86_64-unknown-linux-gnu
+          record "${SUMS_AARCH64}" '[A-Za-z0-9._-]+-aarch64-unknown-linux-gnu(\.tar\.gz)?' aarch64-unknown-linux-gnu
+          if [[ "${DARWIN_RESULT}" == "success" ]]; then
+            record "${SUMS_DARWIN}" '[A-Za-z0-9._-]+-aarch64-apple-darwin(\.tar\.gz)?' aarch64-apple-darwin
+          elif [[ -n "${SUMS_DARWIN}" ]]; then
+            echo "ERROR: hashes recorded for a macOS build that did not succeed" >&2
+            exit 1
+          fi
+          SBOM_BASE="${INPUT_RELEASE_NAME}-${VERSION}"
+          record "${SUMS_SBOM}" "${SBOM_BASE//./\\.}\\.(cdx|spdx)\\.json" "the SBOMs"
+          if [[ "$(base64 -d <<< "${SUMS_SBOM}" | grep -c .)" -ne 2 ]]; then
+            echo "ERROR: the SBOM job did not record exactly two files" >&2
+            exit 1
+          fi
+          cut -c67- "${EXPECTED}" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+          if [[ -n "$(uniq -d "${RUNNER_TEMP}/expected.names")" ]]; then
+            echo "ERROR: a file name was recorded twice" >&2
+            exit 1
+          fi
+          (cd dist && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
+          diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
+          (cd dist && LC_ALL=C sha256sum --check --strict "${EXPECTED}")
 
       - name: Compute deterministic SHA256SUMS
         working-directory: dist
@@ -618,6 +1330,7 @@ jobs:
           subject-path: |
             dist/SHA256SUMS
             dist/*-unknown-linux-gnu
+            dist/*-apple-darwin
             dist/*.tar.gz
             dist/*.cdx.json
             dist/*.spdx.json
@@ -627,6 +1340,7 @@ jobs:
         with:
           subject-path: |
             dist/*-unknown-linux-gnu
+            dist/*-apple-darwin
             dist/*.tar.gz
           sbom-path: dist/${{ inputs.release_name }}-${{ needs.gate.outputs.version }}.cdx.json
 
