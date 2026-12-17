@@ -824,16 +824,20 @@ jobs:
 
   sbom:
     name: Generate binary-derived SBOMs
-    needs: [gate, build, build-darwin]
-    # build-darwin is skipped when darwin_binaries_spec is empty. A skipped need would skip this
-    # job too, so every need is named: the Linux jobs must have succeeded, and the darwin build
-    # must have succeeded or have been left out on purpose.
+    needs: [gate, build, rebuild-verify, build-darwin, rebuild-verify-darwin]
+    # The SBOMs are read from the binaries the reproducibility checks accepted, so this job waits
+    # for them. The darwin jobs are skipped when darwin_binaries_spec is empty. A skipped need
+    # would skip this job too, so every need is named: the Linux jobs must have succeeded, and a
+    # darwin job must have succeeded or have been left out on purpose.
     if: >-
       ${{ !cancelled()
           && needs.gate.result == 'success'
           && needs.build.result == 'success'
+          && needs.rebuild-verify.result == 'success'
           && (needs.build-darwin.result == 'success'
-              || (needs.build-darwin.result == 'skipped' && inputs.darwin_binaries_spec == '')) }}
+              || (needs.build-darwin.result == 'skipped' && inputs.darwin_binaries_spec == ''))
+          && (needs.rebuild-verify-darwin.result == 'success'
+              || (needs.rebuild-verify-darwin.result == 'skipped' && inputs.darwin_binaries_spec == '')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -854,11 +858,46 @@ jobs:
           path: sbom-raw-aarch64
 
       - name: Download aarch64-apple-darwin binaries for binary-derived SBOM extraction
-        if: needs.build-darwin.result == 'success'
+        if: needs.rebuild-verify-darwin.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-aarch64-apple-darwin
           path: sbom-raw-darwin
+
+      - name: Accept only the files the reproducibility checks recorded
+        env:
+          SUMS_X86_64: ${{ needs.rebuild-verify.outputs.sums_x86_64 }}
+          SUMS_AARCH64: ${{ needs.rebuild-verify.outputs.sums_aarch64 }}
+          SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
+          DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+        run: |
+          set -euo pipefail
+          # The same rule as in the bundle and signing jobs: each downloaded file must have a
+          # hash that a reproducibility check computed from its own rebuild, with no other file.
+          accept() {
+            local dir="$1" sums="$2"
+            if [[ -z "${sums}" ]]; then
+              echo "ERROR: no hashes were recorded for ${dir}" >&2
+              exit 1
+            fi
+            base64 -d <<< "${sums}" > "${RUNNER_TEMP}/expected.sha256"
+            if grep -vqE '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "${RUNNER_TEMP}/expected.sha256"; then
+              echo "ERROR: a recorded line is not a hash and a plain file name" >&2
+              exit 1
+            fi
+            cut -c67- "${RUNNER_TEMP}/expected.sha256" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+            (cd "${dir}" && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
+            diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
+            (cd "${dir}" && LC_ALL=C sha256sum --check --strict "${RUNNER_TEMP}/expected.sha256")
+          }
+          accept sbom-raw "${SUMS_X86_64}"
+          accept sbom-raw-aarch64 "${SUMS_AARCH64}"
+          if [[ "${DARWIN_RESULT}" == "success" ]]; then
+            accept sbom-raw-darwin "${SUMS_DARWIN}"
+          elif [[ -e sbom-raw-darwin || -n "${SUMS_DARWIN}" ]]; then
+            echo "ERROR: macOS files without a successful macOS reproducibility check" >&2
+            exit 1
+          fi
 
       - name: Stage raw auditable binaries only (exclude archives and dev/test crates)
         run: |
@@ -979,7 +1018,7 @@ jobs:
           path: artifacts/release-aarch64-unknown-linux-gnu
 
       - name: Download aarch64-apple-darwin release artifact
-        if: needs.build-darwin.result == 'success'
+        if: needs.rebuild-verify-darwin.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-aarch64-apple-darwin
@@ -1121,7 +1160,7 @@ jobs:
           path: artifacts/release-aarch64-unknown-linux-gnu
 
       - name: Download aarch64-apple-darwin release artifact
-        if: needs.build-darwin.result == 'success'
+        if: needs.rebuild-verify-darwin.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-aarch64-apple-darwin
