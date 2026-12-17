@@ -121,6 +121,14 @@ jobs:
             [[ "${INPUT_DARWIN_BINARIES_SPEC}" =~ ${SPEC_PATTERN} ]] \
               || { echo "ERROR: invalid darwin_binaries_spec '${INPUT_DARWIN_BINARIES_SPEC}'" >&2; exit 1; }
           fi
+          # Two tuples with one binary name would write the same output files.
+          for spec in "${INPUT_BINARIES_SPEC}" "${INPUT_DARWIN_BINARIES_SPEC}"; do
+            REPEATED="$(tr ',' '\n' <<< "${spec}" | cut -d: -f2 | LC_ALL=C sort | uniq -d)"
+            if [[ -n "${REPEATED}" ]]; then
+              echo "ERROR: a binary is named more than once in '${spec}': ${REPEATED}" >&2
+              exit 1
+            fi
+          done
           case "${INPUT_TEST_PROFILE}" in
             ca-pkcs11|ra-acme|activity-mtc) ;;
             *) echo "ERROR: unknown test_profile '${INPUT_TEST_PROFILE}'" >&2; exit 1 ;;
@@ -878,25 +886,30 @@ jobs:
           # The same rule as in the bundle and signing jobs: each downloaded file must have a
           # hash that a reproducibility check computed from its own rebuild, with no other file.
           accept() {
-            local dir="$1" sums="$2"
+            local dir="$1" sums="$2" target="$3"
             if [[ -z "${sums}" ]]; then
-              echo "ERROR: no hashes were recorded for ${dir}" >&2
+              echo "ERROR: no hashes were recorded for ${target}" >&2
               exit 1
             fi
             base64 -d <<< "${sums}" > "${RUNNER_TEMP}/expected.sha256"
-            if grep -vqE '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "${RUNNER_TEMP}/expected.sha256"; then
-              echo "ERROR: a recorded line is not a hash and a plain file name" >&2
+            # A check may only speak for files of its own target.
+            if grep -vqE "^[0-9a-f]{64}  [A-Za-z0-9._-]+-${target}(\.tar\.gz)?$" "${RUNNER_TEMP}/expected.sha256"; then
+              echo "ERROR: a line recorded for ${target} is not a hash and a file name of that target" >&2
               exit 1
             fi
             cut -c67- "${RUNNER_TEMP}/expected.sha256" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
+            if [[ -n "$(uniq -d "${RUNNER_TEMP}/expected.names")" ]]; then
+              echo "ERROR: a file name was recorded twice for ${target}" >&2
+              exit 1
+            fi
             (cd "${dir}" && LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort) > "${RUNNER_TEMP}/actual.names"
             diff -u "${RUNNER_TEMP}/expected.names" "${RUNNER_TEMP}/actual.names"
             (cd "${dir}" && LC_ALL=C sha256sum --check --strict "${RUNNER_TEMP}/expected.sha256")
           }
-          accept sbom-raw "${SUMS_X86_64}"
-          accept sbom-raw-aarch64 "${SUMS_AARCH64}"
+          accept sbom-raw "${SUMS_X86_64}" x86_64-unknown-linux-gnu
+          accept sbom-raw-aarch64 "${SUMS_AARCH64}" aarch64-unknown-linux-gnu
           if [[ "${DARWIN_RESULT}" == "success" ]]; then
-            accept sbom-raw-darwin "${SUMS_DARWIN}"
+            accept sbom-raw-darwin "${SUMS_DARWIN}" aarch64-apple-darwin
           elif [[ -e sbom-raw-darwin || -n "${SUMS_DARWIN}" ]]; then
             echo "ERROR: macOS files without a successful macOS reproducibility check" >&2
             exit 1
@@ -973,9 +986,21 @@ jobs:
       - name: Record the SBOM hashes
         id: sums
         working-directory: sbom-out
+        env:
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
-          LC_ALL=C sha256sum -- * > "${RUNNER_TEMP}/sbom.sha256"
+          # The two SBOMs by name, and nothing else: whatever is recorded here is signed.
+          CDX="${INPUT_RELEASE_NAME}-${VERSION}.cdx.json"
+          SPDX="${INPUT_RELEASE_NAME}-${VERSION}.spdx.json"
+          ACTUAL="$(LC_ALL=C find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          if [[ "${ACTUAL}" != "${CDX}"$'\n'"${SPDX}" ]]; then
+            echo "ERROR: sbom-out does not hold exactly ${CDX} and ${SPDX}: ${ACTUAL}" >&2
+            exit 1
+          fi
+          test -f "${CDX}" -a ! -L "${CDX}" -a -f "${SPDX}" -a ! -L "${SPDX}"
+          LC_ALL=C sha256sum -- "${CDX}" "${SPDX}" > "${RUNNER_TEMP}/sbom.sha256"
           cat "${RUNNER_TEMP}/sbom.sha256"
           echo "sums=$(base64 < "${RUNNER_TEMP}/sbom.sha256" | tr -d '\n')" >> "${GITHUB_OUTPUT}"
 
@@ -1061,30 +1086,42 @@ jobs:
           SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
           SUMS_SBOM: ${{ needs.sbom.outputs.sums }}
           DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
           # An artifact is found by its name, and a name can be given other content after the
           # reproducibility check has read it. So every file must have a hash that a check
-          # computed from its own rebuild (or, for the SBOMs, that the job writing them recorded),
-          # and there must be no other file.
+          # computed from its own rebuild (or, for the two SBOMs, that the job writing them
+          # recorded), and there must be no other file. Each record may only name files of its
+          # own kind: a target's binaries and archives, or the two SBOMs.
           EXPECTED="${RUNNER_TEMP}/expected.sha256"
           : > "${EXPECTED}"
-          REQUIRED=(SUMS_X86_64 SUMS_AARCH64 SUMS_SBOM)
+          record() {
+            local sums="$1" names="$2" what="$3" lines
+            if [[ -z "${sums}" ]]; then
+              echo "ERROR: no hashes were recorded for ${what}" >&2
+              exit 1
+            fi
+            lines="$(base64 -d <<< "${sums}")"
+            if grep -vqE "^[0-9a-f]{64}  ${names}$" <<< "${lines}"; then
+              echo "ERROR: a line recorded for ${what} is not a hash and a file name of that kind" >&2
+              exit 1
+            fi
+            printf '%s\n' "${lines}" >> "${EXPECTED}"
+          }
+          record "${SUMS_X86_64}" '[A-Za-z0-9._-]+-x86_64-unknown-linux-gnu(\.tar\.gz)?' x86_64-unknown-linux-gnu
+          record "${SUMS_AARCH64}" '[A-Za-z0-9._-]+-aarch64-unknown-linux-gnu(\.tar\.gz)?' aarch64-unknown-linux-gnu
           if [[ "${DARWIN_RESULT}" == "success" ]]; then
-            REQUIRED+=(SUMS_DARWIN)
+            record "${SUMS_DARWIN}" '[A-Za-z0-9._-]+-aarch64-apple-darwin(\.tar\.gz)?' aarch64-apple-darwin
           elif [[ -n "${SUMS_DARWIN}" ]]; then
             echo "ERROR: hashes recorded for a macOS build that did not succeed" >&2
             exit 1
           fi
-          for name in "${REQUIRED[@]}"; do
-            if [[ -z "${!name}" ]]; then
-              echo "ERROR: no hashes were recorded for ${name}" >&2
-              exit 1
-            fi
-            base64 -d <<< "${!name}" >> "${EXPECTED}"
-          done
-          if grep -vqE '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "${EXPECTED}"; then
-            echo "ERROR: a recorded line is not a hash and a plain file name" >&2
+          SBOM_BASE="${INPUT_RELEASE_NAME}-${VERSION}"
+          record "${SUMS_SBOM}" "${SBOM_BASE//./\\.}\\.(cdx|spdx)\\.json" "the SBOMs"
+          if [[ "$(base64 -d <<< "${SUMS_SBOM}" | grep -c .)" -ne 2 ]]; then
+            echo "ERROR: the SBOM job did not record exactly two files" >&2
             exit 1
           fi
           cut -c67- "${EXPECTED}" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
@@ -1203,30 +1240,42 @@ jobs:
           SUMS_DARWIN: ${{ needs.rebuild-verify-darwin.outputs.sums }}
           SUMS_SBOM: ${{ needs.sbom.outputs.sums }}
           DARWIN_RESULT: ${{ needs.rebuild-verify-darwin.result }}
+          INPUT_RELEASE_NAME: ${{ inputs.release_name }}
+          VERSION: ${{ needs.gate.outputs.version }}
         run: |
           set -euo pipefail
           # An artifact is found by its name, and a name can be given other content after the
           # reproducibility check has read it. So every file must have a hash that a check
-          # computed from its own rebuild (or, for the SBOMs, that the job writing them recorded),
-          # and there must be no other file.
+          # computed from its own rebuild (or, for the two SBOMs, that the job writing them
+          # recorded), and there must be no other file. Each record may only name files of its
+          # own kind: a target's binaries and archives, or the two SBOMs.
           EXPECTED="${RUNNER_TEMP}/expected.sha256"
           : > "${EXPECTED}"
-          REQUIRED=(SUMS_X86_64 SUMS_AARCH64 SUMS_SBOM)
+          record() {
+            local sums="$1" names="$2" what="$3" lines
+            if [[ -z "${sums}" ]]; then
+              echo "ERROR: no hashes were recorded for ${what}" >&2
+              exit 1
+            fi
+            lines="$(base64 -d <<< "${sums}")"
+            if grep -vqE "^[0-9a-f]{64}  ${names}$" <<< "${lines}"; then
+              echo "ERROR: a line recorded for ${what} is not a hash and a file name of that kind" >&2
+              exit 1
+            fi
+            printf '%s\n' "${lines}" >> "${EXPECTED}"
+          }
+          record "${SUMS_X86_64}" '[A-Za-z0-9._-]+-x86_64-unknown-linux-gnu(\.tar\.gz)?' x86_64-unknown-linux-gnu
+          record "${SUMS_AARCH64}" '[A-Za-z0-9._-]+-aarch64-unknown-linux-gnu(\.tar\.gz)?' aarch64-unknown-linux-gnu
           if [[ "${DARWIN_RESULT}" == "success" ]]; then
-            REQUIRED+=(SUMS_DARWIN)
+            record "${SUMS_DARWIN}" '[A-Za-z0-9._-]+-aarch64-apple-darwin(\.tar\.gz)?' aarch64-apple-darwin
           elif [[ -n "${SUMS_DARWIN}" ]]; then
             echo "ERROR: hashes recorded for a macOS build that did not succeed" >&2
             exit 1
           fi
-          for name in "${REQUIRED[@]}"; do
-            if [[ -z "${!name}" ]]; then
-              echo "ERROR: no hashes were recorded for ${name}" >&2
-              exit 1
-            fi
-            base64 -d <<< "${!name}" >> "${EXPECTED}"
-          done
-          if grep -vqE '^[0-9a-f]{64}  [A-Za-z0-9._-]+$' "${EXPECTED}"; then
-            echo "ERROR: a recorded line is not a hash and a plain file name" >&2
+          SBOM_BASE="${INPUT_RELEASE_NAME}-${VERSION}"
+          record "${SUMS_SBOM}" "${SBOM_BASE//./\\.}\\.(cdx|spdx)\\.json" "the SBOMs"
+          if [[ "$(base64 -d <<< "${SUMS_SBOM}" | grep -c .)" -ne 2 ]]; then
+            echo "ERROR: the SBOM job did not record exactly two files" >&2
             exit 1
           fi
           cut -c67- "${EXPECTED}" | LC_ALL=C sort > "${RUNNER_TEMP}/expected.names"
